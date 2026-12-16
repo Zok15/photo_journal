@@ -13,7 +13,7 @@ class OutboxFlowTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_series_uploaded_event_is_written_to_outbox(): void
+    public function test_series_uploaded_event_is_written_to_outbox_exactly_once(): void
     {
         $series = Series::query()->create([
             'title' => 'Sunrise shoot',
@@ -22,6 +22,7 @@ class OutboxFlowTest extends TestCase
 
         event(new SeriesUploaded($series));
 
+        $this->assertDatabaseCount('outbox_events', 1);
         $this->assertDatabaseHas('outbox_events', [
             'type' => 'series.uploaded',
             'status' => 'pending',
