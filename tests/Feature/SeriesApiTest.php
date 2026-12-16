@@ -29,6 +29,41 @@ class SeriesApiTest extends TestCase
         Sanctum::actingAs($this->user);
     }
 
+    public function test_tag_branches_match_descendants_in_both_lists_and_calendars(): void
+    {
+        $day = 0;
+        foreach ([
+            'Flamingo' => ['flamingo', 'lake'],
+            'Unspecified bird' => ['bird'],
+            'Squirrel' => ['squirrel'],
+            'Manual' => ['myCustomTag'],
+        ] as $title => $tags) {
+            $series = Series::create(['user_id' => $this->user->id, 'title' => $title, 'is_public' => true]);
+            $series->tags()->attach(array_map(fn ($name) => Tag::create(['name' => $name])->id, $tags));
+            $series->forceFill(['created_at' => Carbon::create(2026, 1, ++$day, 12)])->save();
+        }
+        $private = Series::create(['user_id' => User::factory()->create()->id, 'title' => 'Private']);
+        $private->tags()->attach(Tag::create(['name' => 'sparrow'])->id);
+
+        foreach (['/api/v1/public/series', '/api/v1/series'] as $url) {
+            $this->getJson($url.'?tag=bird')->assertOk()->assertJsonPath('total', 2)
+                ->assertJsonPath('calendar_dates', ['2026-01-01', '2026-01-02']);
+            $this->getJson($url.'?tag=animal')->assertOk()->assertJsonPath('total', 3);
+            $this->getJson($url.'?tag=bird,water')->assertOk()->assertJsonPath('total', 1)
+                ->assertJsonPath('data.0.title', 'Flamingo');
+            $this->getJson($url.'?tag=flamingo')->assertOk()->assertJsonPath('total', 1);
+            $this->getJson($url.'?tag=myCustomTag')->assertOk()->assertJsonPath('total', 1);
+        }
+        foreach (['/api/v1/public/series', '/api/v1/tags'] as $url) {
+            $this->getJson($url)->assertOk()->assertJsonPath('tag_parents.flamingo', 'bird')
+                ->assertJsonPath('tag_parents.bird', 'animal')
+                ->assertJsonPath('tag_parents.lake', 'water')
+                ->assertJsonMissingPath('tag_parents.sparrow');
+        }
+        $this->assertDatabaseMissing('tags', ['name' => 'animal']);
+        $this->assertDatabaseCount('series_tag', 6);
+    }
+
     public function test_index_returns_paginated_series_with_photos_count(): void
     {
         $first = Series::query()->create([

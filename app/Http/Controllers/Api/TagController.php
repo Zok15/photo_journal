@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreTagRequest;
 use App\Models\Tag;
+use App\Services\TagHierarchy;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -13,7 +14,7 @@ use Illuminate\Http\Request;
  */
 class TagController extends Controller
 {
-    public function index(Request $request): JsonResponse
+    public function index(Request $request, TagHierarchy $hierarchy): JsonResponse
     {
         // Разрешаем доступ авторизованным пользователям (по политике).
         $this->authorize('create', Tag::class);
@@ -41,8 +42,11 @@ class TagController extends Controller
             $tagsQuery->where('name', 'like', $prefix.'%');
         }
 
+        $tags = $tagsQuery->get();
+
         return response()->json([
-            'data' => $tagsQuery->get(),
+            'data' => $tags,
+            'tag_parents' => $hierarchy->parentsFor($tags->pluck('name')),
         ]);
     }
 

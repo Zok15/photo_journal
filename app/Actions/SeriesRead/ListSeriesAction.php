@@ -3,9 +3,9 @@
 namespace App\Actions\SeriesRead;
 
 use App\Models\Series;
-use App\Models\Tag;
 use App\Services\Series\SeriesHttpCacheService;
 use App\Services\Series\SeriesPreviewService;
+use App\Services\TagHierarchy;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -14,7 +14,8 @@ class ListSeriesAction
 {
     public function __construct(
         private SeriesPreviewService $seriesPreviewService,
-        private SeriesHttpCacheService $seriesHttpCacheService
+        private SeriesHttpCacheService $seriesHttpCacheService,
+        private TagHierarchy $hierarchy
     ) {
     }
 
@@ -51,24 +52,7 @@ class ListSeriesAction
             });
         }
 
-        $tagFilter = trim((string) ($validated['tag'] ?? ''));
-        if ($tagFilter !== '') {
-            $tags = collect(explode(',', $tagFilter))
-                ->map(fn ($tag): string => Tag::normalizeTagName((string) $tag))
-                ->filter()
-                ->unique()
-                ->values()
-                ->all();
-
-            foreach ($tags as $tagName) {
-                $query->whereHas('tags', function ($builder) use ($tagName): void {
-                    $builder->where('name', $tagName);
-                });
-                $calendarDatesQuery->whereHas('tags', function ($builder) use ($tagName): void {
-                    $builder->where('name', $tagName);
-                });
-            }
-        }
+        $this->hierarchy->filter($validated['tag'] ?? '', $query, $calendarDatesQuery);
 
         $calendarDates = [];
         if (! $statusOnly) {
