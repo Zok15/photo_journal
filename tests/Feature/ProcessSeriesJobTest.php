@@ -14,7 +14,6 @@ class ProcessSeriesJobTest extends TestCase
     public function test_process_series_keeps_event_flow_when_feature_flags_disabled(): void
     {
         config()->set('photo_processing.preview_enabled', false);
-        config()->set('photo_processing.exif_enabled', false);
 
         $series = Series::query()->create([
             'title' => 'Flagged flow',

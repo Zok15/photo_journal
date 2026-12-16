@@ -4,12 +4,14 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Series;
-use App\Support\SeriesResponseCache;
+use App\Services\Series\SeriesModeration;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class AdminSeriesModerationController extends Controller
 {
+    public function __construct(private SeriesModeration $moderation) {}
+
     public function index(Request $request): JsonResponse
     {
         $this->ensureAdmin($request);
@@ -41,32 +43,30 @@ class AdminSeriesModerationController extends Controller
             'reason' => ['nullable', 'string', 'max:500'],
         ]);
 
-        $series->forceFill([
-            'is_public' => true,
-            'publication_status' => Series::PUBLICATION_PUBLISHED,
-            'moderation_status' => Series::MODERATION_MANUAL_APPROVED,
-            'moderation_reason' => $data['reason'] ?? 'Manually approved by admin.',
-            'moderation_labels' => [],
-            'publication_requested_at' => $series->publication_requested_at ?? now(),
-            'moderated_at' => now(),
-            'moderated_by' => (int) $request->user()->id,
-        ])->save();
+        $this->moderation->decideSeries($series, $request->user()->id, true, $data['reason'] ?? null);
 
-        $this->invalidateSeriesCaches($series);
+        return response()->json(['data' => $series->fresh()->loadCount('photos')->load('tags')]);
+    }
 
-        return response()->json([
-            'data' => $series->fresh()->loadCount('photos')->load('tags'),
-        ]);
+    public function reject(Request $request, Series $series): JsonResponse
+    {
+        $this->ensureAdmin($request);
+        $this->moderation->decideSeries($series, $request->user()->id, false);
+
+        return response()->json(['data' => $series->fresh()]);
+    }
+
+    public function reviewPhoto(Request $request, Series $series, int $photo): JsonResponse
+    {
+        $this->ensureAdmin($request);
+        $data = $request->validate(['status' => ['required', 'in:approved,rejected']]);
+        $this->moderation->decidePhoto($series, $photo, $request->user()->id, $data['status']);
+
+        return response()->json(['data' => $series->fresh()]);
     }
 
     private function ensureAdmin(Request $request): void
     {
         abort_unless($request->user()?->hasAnyRole(['super_admin', 'moderator']), 403);
-    }
-
-    private function invalidateSeriesCaches(Series $series): void
-    {
-        SeriesResponseCache::bumpUser((int) $series->user_id);
-        SeriesResponseCache::bumpSeries((int) $series->id);
     }
 }

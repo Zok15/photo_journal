@@ -180,6 +180,7 @@ class ListPublicSeriesAction
 
         $paginator->setCollection($collection->map(function (Series $series) use ($previewMap, $takenAtBySeriesId): array {
             $data = $series->toArray();
+            unset($data['moderation_labels'], $data['moderation_reason'], $data['moderated_by']);
             $data['preview_photos'] = $previewMap[(int) $series->id] ?? [];
             $data['owner_name'] = (string) ($series->user?->name ?? '');
             $data['taken_at'] = $takenAtBySeriesId[(int) $series->id] ?? null;

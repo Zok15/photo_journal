@@ -5,6 +5,10 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -29,6 +33,38 @@ jobs:
       - name: Composer install (CI sanity)
         run: composer install --no-interaction --no-progress --prefer-dist
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache CPU inference files
+        id: vision
+        uses: actions/cache@v4
+        with:
+          path: tools/vision_tagger/.cache/release
+          key: vision-b32-${{ hashFiles('tools/vision_tagger/labels.py', 'tools/vision_tagger/search_topics.py', 'tools/vision_tagger/export_model.py', 'tools/vision_tagger/models.json', 'tools/vision_tagger/prepare_moderation.py') }}
+
+      - name: Prepare and test ONNX models off the application server
+        working-directory: tools/vision_tagger
+        env:
+          OMP_NUM_THREADS: "2"
+          VISION_EXPORT_DIR: .cache/release
+          VISION_ARTIFACT_DIR: .cache/release/b32-v6
+          MODERATION_DIR: .cache/release/moderation
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements-onnx.txt
+          if [ "${{ steps.vision.outputs.cache-hit }}" != true ]; then
+            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0+cpu torchvision==0.21.0+cpu
+            python -m pip install onnx==1.17.0 transformers==4.52.4
+            python export_model.py b32
+          fi
+          for model in notsosafety-small swiftformer-s; do
+            MODERATION_MODEL="$model" python prepare_moderation.py
+            MODERATION_MODEL="$model" python -m unittest discover
+          done
+          (cd .cache/release && sha256sum b32-v6/* moderation/*/*/* > SHA256SUMS)
+
       - name: Add SSH key
         uses: webfactory/ssh-agent@v0.9.0
         with:
@@ -45,6 +81,15 @@ jobs:
           VISION_TAGGER_GROUP: ${{ secrets.VISION_TAGGER_GROUP }}
           DEPLOY_USER: ${{ secrets.SSH_USER }}
         run: |
+          set -euo pipefail
+          RELEASE="vision-$(sha256sum tools/vision_tagger/.cache/release/SHA256SUMS | cut -d' ' -f1)"
+          HOST="${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}"
+          SSH=(ssh -p "${{ secrets.SSH_PORT }}" -o StrictHostKeyChecking=no "$HOST")
+          TARGET="$BACKEND_PATH/tools/vision_tagger/.cache/$RELEASE"
+          if ! "${SSH[@]}" "cd '$TARGET' && sha256sum --check --status SHA256SUMS"; then
+            tar -C tools/vision_tagger/.cache/release -cf - . | "${SSH[@]}" \
+              "mkdir -p '$TARGET' && cd '$TARGET' && tar -xf - && sha256sum --check --status SHA256SUMS"
+          fi
           cat > /tmp/remote_deploy.sh <<'REMOTE'
           set -euo pipefail
 
@@ -63,11 +108,17 @@ jobs:
           fi
 
           git fetch origin main --prune
-          git pull --ff-only origin main
+          test "$(git rev-parse origin/main)" = "$DEPLOY_SHA"
+          VISION_PATH="$BACKEND_PATH/tools/vision_tagger"
+          ARTIFACTS="$VISION_PATH/.cache/$RELEASE"
+          VENV="$VISION_PATH/.cache/onnx-venv-$(git rev-parse "$DEPLOY_SHA:tools/vision_tagger/requirements-onnx.txt")"
+          python3 -m venv "$VENV"
+          git show "$DEPLOY_SHA:tools/vision_tagger/requirements-onnx.txt" > "$VENV/requirements.txt"
+          "$VENV/bin/python" -m pip install -r "$VENV/requirements.txt"
 
           if [ "$(id -u)" -eq 0 ]; then
             SUDO=""
-          elif sudo -n /bin/systemctl status "${VISION_TAGGER_SERVICE:-vision-tagger}" >/dev/null 2>&1; then
+          elif sudo -n /bin/systemctl show "${VISION_TAGGER_SERVICE:-vision-tagger}" >/dev/null 2>&1; then
             SUDO="sudo -n"
           else
             echo "Passwordless sudo is required for deploy user (${DEPLOY_USER}) to manage services."
@@ -84,7 +135,7 @@ jobs:
               exit 1
             fi
 
-            PHP_MM="$(php -r 'echo PHP_MAJOR_VERSION.\".\".PHP_MINOR_VERSION;')"
+            PHP_MM="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
             PHP_GD_PACKAGE="php${PHP_MM}-gd"
 
             $SUDO apt-get update -y
@@ -99,6 +150,15 @@ jobs:
             fi
           fi
 
+          QUEUE_SERVICE_NAME="${QUEUE_WORKER_SERVICE:-photo-journal-queue}"
+          git merge-base --is-ancestor HEAD "$DEPLOY_SHA"
+          php artisan down --retry=60
+          trap 'cd "$BACKEND_PATH"; php artisan up' EXIT
+          if $SUDO systemctl is-active --quiet "$QUEUE_SERVICE_NAME"; then
+            $SUDO systemctl stop "$QUEUE_SERVICE_NAME"
+          fi
+          git merge --ff-only "$DEPLOY_SHA"
+          php artisan config:clear
           composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
 
           php artisan migrate --force
@@ -108,16 +168,10 @@ jobs:
           php artisan view:cache || true
 
           php artisan storage:link || true
-          php artisan queue:restart || true
+          MODEL=$(php -r 'require "vendor/autoload.php"; echo (require "bootstrap/cache/config.php")["moderation"]["model"];')
+          test -d "$ARTIFACTS/moderation/$MODEL"
 
           $SUDO systemctl reload "$PHP_FPM_SERVICE" || true
-
-          # Vision tagger (uvicorn): create/update venv, install deps and restart systemd service.
-          cd "$BACKEND_PATH/tools/vision_tagger"
-
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install -r requirements.txt
 
           SERVICE_NAME="${VISION_TAGGER_SERVICE:-vision-tagger}"
           SERVICE_GROUP="${VISION_TAGGER_GROUP:-www-data}"
@@ -135,7 +189,13 @@ jobs:
           Group=${SERVICE_GROUP}
           WorkingDirectory=${BACKEND_PATH}/tools/vision_tagger
           Environment=PYTHONUNBUFFERED=1
-          ExecStart=${BACKEND_PATH}/tools/vision_tagger/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8010
+          Environment=VISION_ARTIFACT_DIR=${ARTIFACTS}/b32-v6
+          Environment=MODERATION_DIR=${ARTIFACTS}/moderation
+          Environment=MODERATION_MODEL=${MODEL}
+          Environment=OMP_NUM_THREADS=2
+          Environment=OPENBLAS_NUM_THREADS=1
+          MemoryMax=1408M
+          ExecStart=${VENV}/bin/uvicorn app:app --host 127.0.0.1 --port 8010
           Restart=always
           RestartSec=3
 
@@ -143,7 +203,6 @@ jobs:
           WantedBy=multi-user.target
           SERVICE
 
-          QUEUE_SERVICE_NAME="${QUEUE_WORKER_SERVICE:-photo-journal-queue}"
           QUEUE_SERVICE_UNIT="/etc/systemd/system/${QUEUE_SERVICE_NAME}.service"
 
           $SUDO tee "$QUEUE_SERVICE_UNIT" >/dev/null <<SERVICE
@@ -156,6 +215,7 @@ jobs:
           User=${DEPLOY_USER}
           Group=${APP_GROUP}
           WorkingDirectory=${BACKEND_PATH}
+          TimeoutStopSec=1260
           ExecStart=/usr/bin/php artisan queue:work --queue=moderation,default --sleep=1 --tries=3 --timeout=1200 --max-time=3600
           ExecReload=/usr/bin/php artisan queue:restart
           Restart=always
@@ -196,17 +256,28 @@ jobs:
           SERVICE
 
           $SUDO systemctl daemon-reload
-          $SUDO systemctl enable --now "$SERVICE_NAME"
+          $SUDO systemctl enable "$SERVICE_NAME" "$QUEUE_SERVICE_NAME"
           $SUDO systemctl restart "$SERVICE_NAME"
-          $SUDO systemctl --no-pager -l status "$SERVICE_NAME" || true
-          $SUDO systemctl enable --now "$QUEUE_SERVICE_NAME"
+          "$VENV/bin/python" - "$MODEL" <<'PY'
+          import json, sys, time, urllib.request
+          for _ in range(60):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8010/health", timeout=2) as response:
+                      data = json.load(response)
+                  if data.get("ok") and data.get("schema") == 5 and data.get("moderation_model") == sys.argv[1]:
+                      break
+              except OSError:
+                  pass
+              time.sleep(1)
+          else:
+              sys.exit("Vision service failed readiness check")
+          PY
           $SUDO systemctl restart "$QUEUE_SERVICE_NAME"
-          $SUDO systemctl --no-pager -l status "$QUEUE_SERVICE_NAME" || true
+          $SUDO systemctl is-active --quiet "$QUEUE_SERVICE_NAME"
           $SUDO systemctl enable --now "${SCHEDULER_SERVICE_NAME}.timer"
           $SUDO systemctl restart "${SCHEDULER_SERVICE_NAME}.timer"
           $SUDO systemctl --no-pager -l status "${SCHEDULER_SERVICE_NAME}.timer" || true
           REMOTE
 
-          ssh -p ${{ secrets.SSH_PORT }} -o StrictHostKeyChecking=no \
-            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} \
-            "BACKEND_PATH='${BACKEND_PATH}' PHP_FPM_SERVICE='${PHP_FPM_SERVICE}' QUEUE_WORKER_SERVICE='${QUEUE_WORKER_SERVICE}' SCHEDULER_SERVICE='${SCHEDULER_SERVICE}' APP_SERVICE_GROUP='${APP_SERVICE_GROUP}' VISION_TAGGER_SERVICE='${VISION_TAGGER_SERVICE}' VISION_TAGGER_GROUP='${VISION_TAGGER_GROUP}' DEPLOY_USER='${DEPLOY_USER}' bash -se" < /tmp/remote_deploy.sh
+          "${SSH[@]}" \
+            "DEPLOY_SHA='${GITHUB_SHA}' RELEASE='${RELEASE}' BACKEND_PATH='${BACKEND_PATH}' PHP_FPM_SERVICE='${PHP_FPM_SERVICE}' QUEUE_WORKER_SERVICE='${QUEUE_WORKER_SERVICE}' SCHEDULER_SERVICE='${SCHEDULER_SERVICE}' APP_SERVICE_GROUP='${APP_SERVICE_GROUP}' VISION_TAGGER_SERVICE='${VISION_TAGGER_SERVICE}' VISION_TAGGER_GROUP='${VISION_TAGGER_GROUP}' DEPLOY_USER='${DEPLOY_USER}' bash -se" < /tmp/remote_deploy.sh

@@ -2,9 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Jobs\ModerateSeriesContent;
 use App\Jobs\ProcessSeries;
-use App\Jobs\SyncSeriesAutoTags;
 use App\Models\Photo;
 use App\Models\Series;
 use App\Models\Tag;
@@ -144,7 +142,6 @@ class SeriesApiTest extends TestCase
         ]);
 
         Queue::assertPushed(ProcessSeries::class, 1);
-        Queue::assertPushed(SyncSeriesAutoTags::class, 1);
     }
 
     public function test_store_public_series_starts_pending_moderation(): void
@@ -166,7 +163,7 @@ class SeriesApiTest extends TestCase
             'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
             'moderation_status' => Series::MODERATION_PENDING,
         ]);
-        Queue::assertPushed(ModerateSeriesContent::class, 1);
+        Queue::assertPushed(ProcessSeries::class, 1);
     }
 
     public function test_unverified_user_cannot_store_series(): void
@@ -242,14 +239,14 @@ class SeriesApiTest extends TestCase
 
         $writes = 0;
         $disk = \Mockery::mock();
-        $disk->shouldReceive('putFileAs')
-            ->andReturnUsing(function ($path, $file, $name, $options = []) use (&$writes) {
+        $disk->shouldReceive('put')
+            ->andReturnUsing(function ($path, $binary) use (&$writes) {
                 $writes++;
                 if ($writes === 2) {
                     throw new \RuntimeException('Disk write failed');
                 }
 
-                return $path.'/'.$name;
+                return true;
             });
         $disk->shouldReceive('delete')->andReturnTrue();
 
@@ -594,7 +591,7 @@ class SeriesApiTest extends TestCase
             'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
             'moderation_status' => Series::MODERATION_PENDING,
         ]);
-        Queue::assertPushed(ModerateSeriesContent::class, 1);
+        Queue::assertPushed(ProcessSeries::class, 1);
     }
 
     public function test_index_without_filters_preserves_default_behavior(): void
@@ -1122,7 +1119,7 @@ class SeriesApiTest extends TestCase
     private function fakeImage(string $name): UploadedFile
     {
         $png = base64_decode(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7YfU8AAAAASUVORK5CYII=',
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAA7EAAAOxAGVKw4bAAAADElEQVQImWNgYGAAAAAEAAGjChXjAAAAAElFTkSuQmCC',
             true
         );
 

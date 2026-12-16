@@ -2,16 +2,17 @@
 
 namespace Tests\Feature;
 
+use App\Actions\SeriesPhoto\RebuildSeriesTagsAction;
 use App\Jobs\ProcessSeries;
-use App\Jobs\SyncSeriesAutoTags;
 use App\Models\Series;
 use App\Models\Tag;
 use App\Models\User;
 use App\Services\ExifMetadataExtractor;
+use App\Services\PhotoAutoTagger;
 use App\Services\VisionTaggerClient;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
@@ -76,7 +77,6 @@ class SeriesPhotoUploadTest extends TestCase
         }
 
         Queue::assertPushed(ProcessSeries::class, 1);
-        Queue::assertPushed(SyncSeriesAutoTags::class, 1);
     }
 
     public function test_upload_persists_exif_metadata_when_available(): void
@@ -383,6 +383,7 @@ class SeriesPhotoUploadTest extends TestCase
 
     public function test_retag_endpoint_filters_garbage_tags_from_vision_output(): void
     {
+        Queue::fake();
         config()->set('filesystems.default', 'local');
         config()->set('vision.enabled', true);
         Storage::fake('local');
@@ -401,10 +402,8 @@ class SeriesPhotoUploadTest extends TestCase
         $series->tags()->detach();
 
         $vision = \Mockery::mock(VisionTaggerClient::class);
-        $vision->shouldReceive('isEnabled')->andReturn(true);
-        $vision->shouldReceive('isHealthy')->andReturn(true);
         $vision->shouldReceive('detectTags')
-            ->andReturn(['qv7xrvzbeasaatbaaaaaa', 'mh', 'akv68qycaolyvwvp', 'novyiTegProverka', 'flower']);
+            ->andReturn(['tags' => ['qv7xrvzbeasaatbaaaaaa', 'mh', 'akv68qycaolyvwvp', 'novyiTegProverka', 'flower'], 'scores' => array_fill_keys(['qv7xrvzbeasaatbaaaaaa', 'mh', 'akv68qycaolyvwvp', 'novyiTegProverka', 'flower'], 0.8), 'moderation' => $this->moderation()]);
         $this->app->instance(VisionTaggerClient::class, $vision);
 
         $response = $this->postJson("/api/v1/series/{$series->id}/photos/retag");
@@ -418,13 +417,11 @@ class SeriesPhotoUploadTest extends TestCase
         $this->assertNotContains('novyiTegProverka', $names);
     }
 
-    public function test_retag_forces_vision_even_when_local_tags_already_reach_skip_threshold(): void
+    public function test_retag_uses_vision_with_many_local_tags(): void
     {
         Queue::fake();
         config()->set('filesystems.default', 'local');
         config()->set('vision.enabled', false);
-        config()->set('vision.skip_if_tags_count_at_least', 1);
-        config()->set('vision.model_version', 'test-v1-'.(string) \Illuminate\Support\Str::uuid());
         Storage::fake('local');
 
         $series = Series::query()->create([
@@ -442,11 +439,8 @@ class SeriesPhotoUploadTest extends TestCase
 
         config()->set('vision.enabled', true);
         $vision = \Mockery::mock(VisionTaggerClient::class);
-        $vision->shouldReceive('isEnabled')->andReturn(true);
-        $vision->shouldReceive('isHealthy')->andReturn(true);
-        $vision->shouldReceive('detectTags')->once()->andReturn(['snowdrop']);
+        $vision->shouldReceive('detectTags')->once()->andReturn(['tags' => ['snowdrop'], 'moderation' => $this->moderation(), 'scores' => ['snowdrop' => 0.8]]);
         $this->app->instance(VisionTaggerClient::class, $vision);
-        $this->app->instance(\App\Services\PhotoAutoTagger::class, new \App\Services\PhotoAutoTagger($vision));
 
         $response = $this->postJson("/api/v1/series/{$series->id}/photos/retag");
         $response->assertOk();
@@ -456,6 +450,7 @@ class SeriesPhotoUploadTest extends TestCase
 
     public function test_retag_uses_preview_path_for_vision_when_available(): void
     {
+        Queue::fake();
         config()->set('filesystems.default', 'local');
         config()->set('vision.enabled', true);
         Storage::fake('local');
@@ -482,14 +477,12 @@ class SeriesPhotoUploadTest extends TestCase
         $series->tags()->detach();
 
         $vision = \Mockery::mock(VisionTaggerClient::class);
-        $vision->shouldReceive('isEnabled')->andReturn(true);
-        $vision->shouldReceive('isHealthy')->andReturn(true);
         $vision->shouldReceive('detectTags')
             ->once()
-            ->withArgs(function (string $disk, string $path) use ($previewPath): bool {
-                return $disk === 'local' && $path === $previewPath;
+            ->withArgs(function (string $bytes, string $path) use ($previewPath): bool {
+                return $bytes === 'preview-bytes' && $path === $previewPath;
             })
-            ->andReturn(['snowdrop']);
+            ->andReturn(['tags' => ['snowdrop'], 'moderation' => $this->moderation(), 'scores' => ['snowdrop' => 0.8]]);
         $this->app->instance(VisionTaggerClient::class, $vision);
 
         $response = $this->postJson("/api/v1/series/{$series->id}/photos/retag");
@@ -504,10 +497,7 @@ class SeriesPhotoUploadTest extends TestCase
         Queue::fake();
         config()->set('filesystems.default', 'local');
         config()->set('vision.enabled', true);
-        config()->set('vision.model_version', 'test-v1-'.(string) \Illuminate\Support\Str::uuid());
-        config()->set('vision.cache_ttl_seconds', 3600);
         Storage::fake('local');
-        Cache::flush();
 
         $series = Series::query()->create([
             'user_id' => $this->user->id,
@@ -523,11 +513,8 @@ class SeriesPhotoUploadTest extends TestCase
         $series->tags()->detach();
 
         $vision = \Mockery::mock(VisionTaggerClient::class);
-        $vision->shouldReceive('isEnabled')->andReturn(true);
-        $vision->shouldReceive('isHealthy')->andReturn(true);
-        $vision->shouldReceive('detectTags')->once()->andReturn(['snowdrop']);
+        $vision->shouldReceive('detectTags')->once()->andReturn(['tags' => ['snowdrop'], 'moderation' => $this->moderation(), 'scores' => ['snowdrop' => 0.8]]);
         $this->app->instance(VisionTaggerClient::class, $vision);
-        $this->app->instance(\App\Services\PhotoAutoTagger::class, new \App\Services\PhotoAutoTagger($vision));
 
         $first = $this->postJson("/api/v1/series/{$series->id}/photos/retag");
         $first->assertOk();
@@ -537,13 +524,11 @@ class SeriesPhotoUploadTest extends TestCase
         $second->assertJsonPath('data.processed', 1);
     }
 
-    public function test_sync_series_auto_tags_forces_vision_on_initial_background_run(): void
+    public function test_process_series_runs_vision_on_initial_background_run(): void
     {
         Queue::fake();
         config()->set('filesystems.default', 'local');
         config()->set('vision.enabled', true);
-        config()->set('vision.skip_if_tags_count_at_least', 1);
-        config()->set('vision.model_version', 'test-v1-'.(string) \Illuminate\Support\Str::uuid());
         Storage::fake('local');
 
         $series = Series::query()->create([
@@ -560,13 +545,12 @@ class SeriesPhotoUploadTest extends TestCase
         $series->tags()->detach();
 
         $vision = \Mockery::mock(VisionTaggerClient::class);
-        $vision->shouldReceive('isEnabled')->andReturn(true);
-        $vision->shouldReceive('isHealthy')->andReturn(true);
-        $vision->shouldReceive('detectTags')->once()->andReturn(['snowdrop']);
+        $vision->shouldReceive('detectTags')->once()->andReturn(['tags' => ['snowdrop'], 'moderation' => $this->moderation(), 'scores' => ['snowdrop' => 0.8]]);
         $this->app->instance(VisionTaggerClient::class, $vision);
 
-        $job = new SyncSeriesAutoTags($series->id);
-        $job->handle(app(\App\Services\PhotoAutoTagger::class));
+        $job = new ProcessSeries($series->id, $series->fresh()->photos_revision);
+        $job->handle();
+        Queue::pushed(ProcessSeries::class)->first(fn ($job) => ! $job->upload)->handle();
         $this->assertGreaterThan(0, $series->fresh()->tags()->count());
     }
 
@@ -1042,10 +1026,109 @@ class SeriesPhotoUploadTest extends TestCase
         $response->assertNotFound();
     }
 
+    private function visionSeries(): Series
+    {
+        config(['filesystems.default' => 'local', 'vision.enabled' => true, 'vision.url' => 'http://vision/tag']);
+        Storage::fake('local');
+
+        return Series::create([
+            'user_id' => $this->user->id,
+            'title' => 'Vision',
+            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
+            'moderation_status' => Series::MODERATION_PENDING,
+        ]);
+    }
+
+    public function test_late_photos_outvote_early_labels_and_keep_manual_tags_first(): void
+    {
+        $series = $this->visionSeries();
+        $series->tags()->attach(Tag::create(['name' => 'manual']));
+        $sequence = Http::sequence();
+        foreach (['city', 'lake', 'mountain', 'bird', 'bird'] as $i => $tag) {
+            $path = "photo-$i.jpg";
+            Storage::disk('local')->put($path, "bytes-$i");
+            $series->photos()->create(['path' => $path, 'original_name' => 'fotokartochkoi.jpg']);
+            $tags = $i < 3 ? array_map(fn ($suffix) => $tag.$suffix, range('A', 'H')) : [$tag];
+            $sequence->push(['tags' => $tags, 'scores' => array_fill_keys($tags, 0.75), 'moderation' => $this->moderation()]);
+        }
+        Http::fake(['*/tag' => $sequence]);
+        $result = app(RebuildSeriesTagsAction::class)->execute($series);
+        $this->assertSame(0, $result['failed']);
+        $names = $series->tags()->pluck('name')->all();
+        $this->assertCount(21, $names);
+        $this->assertSame(['manual', 'bird'], array_slice($names, 0, 2));
+        $this->assertContains(now()->format('Y'), $names);
+        $this->assertNotContains('fotokartochkoi', $names);
+    }
+
+    public function test_weak_visual_tag_needs_support_from_a_second_photo(): void
+    {
+        $series = $this->visionSeries();
+        $sequence = Http::sequence();
+        foreach ([['macro' => 0.3, 'amphibian' => 0.22], ['macro' => 0.25, 'scorpion' => 0.8]] as $i => $scores) {
+            $path = "image-$i.jpg";
+            Storage::disk('local')->put($path, $path);
+            $series->photos()->create(['path' => $path, 'original_name' => $path]);
+            $sequence->push(['tags' => array_keys($scores), 'scores' => $scores, 'moderation' => $this->moderation()]);
+        }
+        Http::fake(['*/tag' => $sequence]);
+        app(RebuildSeriesTagsAction::class)->execute($series);
+        $names = $series->tags()->pluck('name')->all();
+        $this->assertContains('macro', $names);
+        $this->assertContains('scorpion', $names);
+        $this->assertNotContains('amphibian', $names);
+    }
+
+    public function test_moderation_and_search_share_predictions_but_not_safety_labels(): void
+    {
+        $series = $this->visionSeries();
+        Storage::disk('local')->put('a.jpg', 'pixels');
+        $photo = $series->photos()->create(['path' => 'a.jpg', 'original_name' => 'irrelevant.jpg']);
+        $photo->metadata()->create(['taken_at' => '2019-03-01']);
+        Http::fake(['*/tag' => Http::response([
+            'tags' => ['bird'], 'scores' => ['bird' => 0.8], 'moderation' => $this->moderation(),
+        ])]);
+        $tagger = app(PhotoAutoTagger::class);
+        $groups = $tagger->candidates($photo, 'local');
+        $this->assertSame(['bird' => 0.8], $groups['visual']);
+        $this->assertSame(['2019', 'march'], $groups['metadata']);
+        $this->assertSame(Series::MODERATION_APPROVED, $photo->fresh()->moderation->decision());
+        Http::assertSentCount(1);
+    }
+
+    public function test_failed_predictions_are_retried_without_approving_or_erasing_tags(): void
+    {
+        $series = $this->visionSeries();
+        $series->tags()->attach(Tag::create(['name' => 'lake']), ['source' => 'auto']);
+        Storage::disk('local')->put('a.jpg', 'pixels');
+        $series->photos()->create(['path' => 'a.jpg', 'original_name' => 'a.jpg']);
+        Http::fake([
+            '*/tag' => Http::sequence()->pushStatus(503)
+                ->push(['tags' => [], 'scores' => []])
+                ->push(['tags' => ['bird'], 'scores' => ['bird' => 0.9], 'moderation' => $this->moderation()]),
+        ]);
+        $action = app(RebuildSeriesTagsAction::class);
+        $this->assertSame(1, $action->execute($series)['failed']);
+        $this->assertSame(['lake'], $series->tags()->pluck('name')->all());
+        $this->assertSame(1, $action->execute($series)['failed']);
+        $this->assertSame(Series::MODERATION_PENDING, $series->refresh()->moderation_status);
+        $this->assertSame(0, $action->execute($series)['failed']);
+        $this->assertContains('bird', $series->tags()->pluck('name')->all());
+    }
+
+    private function moderation(): array
+    {
+        return [
+            'model' => config('moderation.model'),
+            'version' => config('moderation.revision'),
+            'scores' => array_fill_keys(config('moderation.labels'), 0.0),
+        ];
+    }
+
     private function fakeImage(string $name): UploadedFile
     {
         $png = base64_decode(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7YfU8AAAAASUVORK5CYII=',
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAA7EAAAOxAGVKw4bAAAADElEQVQImWNgYGAAAAAEAAGjChXjAAAAAElFTkSuQmCC',
             true
         );
 

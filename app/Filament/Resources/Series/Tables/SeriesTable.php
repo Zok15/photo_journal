@@ -3,7 +3,7 @@
 namespace App\Filament\Resources\Series\Tables;
 
 use App\Models\Series;
-use App\Support\SeriesResponseCache;
+use App\Services\Series\SeriesModeration;
 use Filament\Actions\Action;
 use Filament\Actions\BulkActionGroup;
 use Filament\Actions\DeleteBulkAction;
@@ -93,17 +93,7 @@ class SeriesTable
                         Series::PUBLICATION_REJECTED,
                     ], true))
                     ->action(function (Series $record): void {
-                        $record->forceFill([
-                            'is_public' => true,
-                            'publication_status' => Series::PUBLICATION_PUBLISHED,
-                            'moderation_status' => Series::MODERATION_MANUAL_APPROVED,
-                            'moderation_reason' => 'Manually approved by admin.',
-                            'moderation_labels' => [],
-                            'moderated_at' => now(),
-                            'moderated_by' => auth()->id(),
-                        ])->save();
-                        SeriesResponseCache::bumpUser((int) $record->user_id);
-                        SeriesResponseCache::bumpSeries((int) $record->id);
+                        app(SeriesModeration::class)->decideSeries($record, auth()->id(), true);
                     }),
                 EditAction::make(),
             ])

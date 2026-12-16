@@ -20,6 +20,7 @@ use App\Models\Series;
 use App\Services\Series\SeriesCacheService;
 use App\Services\Series\SeriesPhotoOwnershipService;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class SeriesPhotoController extends Controller
@@ -107,12 +108,25 @@ class SeriesPhotoController extends Controller
         return response()->json($this->updateSeriesPhotoAction->execute($series, $photo, $request->validated()));
     }
 
+    public function destroyRejected(Request $request, Series $series): JsonResponse
+    {
+        abort_unless($request->user()->id === $series->user_id, 403);
+        $data = $request->validate([
+            'photo_ids' => ['required', 'array', 'list', 'min:1'],
+            'photo_ids.*' => ['integer', 'min:1', 'distinct'],
+        ]);
+
+        $this->destroySeriesPhotoAction->execute($series, $data['photo_ids'], rejectedOnly: true);
+
+        return response()->json(status: 204);
+    }
+
     public function destroy(Series $series, Photo $photo): JsonResponse
     {
         $this->seriesPhotoOwnershipService->ensureBelongsToSeries($series, $photo);
         $this->authorize('delete', $photo);
 
-        $this->destroySeriesPhotoAction->execute($series, $photo, (string) config('filesystems.default'));
+        $this->destroySeriesPhotoAction->execute($series, [$photo->id]);
 
         return response()->json(status: 204);
     }

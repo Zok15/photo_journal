@@ -3,6 +3,9 @@
 namespace App\Services;
 
 use App\Models\Photo;
+use App\Services\Series\SeriesModeration;
+use Illuminate\Support\Facades\DB;
+use App\Jobs\ProcessSeries;
 use App\Models\Series;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Log;
@@ -24,46 +27,28 @@ class PhotoBatchUploader
      * @param array<int, UploadedFile> $files
      * @return array{created: array<int, mixed>, failed: array<int, array{original_name: string, error_code: string, message: string}>}
      */
-    public function uploadToSeries(Series $series, array $files, string $disk): array
+    public function uploadToSeries(Series $series, array $files, string $disk, bool $defer): array
     {
         $directory = "photos/series/{$series->id}";
-        $created = [];
+        $prepared = [];
         $failed = [];
-        $storedPaths = [];
-
-        /** @var UploadedFile $file */
         foreach ($files as $file) {
-            $path = null;
-            $preparedMetadata = null;
-
             try {
-                // Extract EXIF before writing the file to storage.
-                $preparedMetadata = $this->exifMetadataExtractor->extractFromUploadedFile($file);
-
-                $preparedImage = $this->prepareWebImageOrFail($file);
-                $path = $this->storeOrFail($preparedImage['binary'], $directory, $disk);
-                $storedPaths[] = $path;
-
-                $photo = $series->photos()->create([
-                    'path' => $path,
-                    'original_name' => $file->getClientOriginalName(),
-                    'size' => $preparedImage['size'],
-                    'mime' => $preparedImage['mime'],
-                ]);
-
-                $this->storePreparedMetadata($photo, $file, $preparedMetadata);
-                $created[] = $photo;
+                $metadata = $this->exifMetadataExtractor->extractFromUploadedFile($file);
+                $image = $this->prepareWebImageOrFail($file);
+                $path = $this->storeOrFail($image['binary'], $directory, $disk);
+                $prepared[] = [
+                    'file' => $file, 'metadata' => $metadata,
+                    'attributes' => [
+                        'path' => $path,
+                        'original_name' => $file->getClientOriginalName(),
+                        'size' => $image['size'],
+                        'mime' => $image['mime'],
+                    ],
+                ];
+                unset($image);
             } catch (Throwable $e) {
-                // Если ошибка произошла после записи файла, удаляем "сироту" из storage.
-                if (is_string($path) && $path !== '') {
-                    Storage::disk($disk)->delete($path);
-
-                    $storedPaths = array_values(array_filter(
-                        $storedPaths,
-                        fn (string $storedPath): bool => $storedPath !== $path
-                    ));
-                }
-
+                report($e);
                 $failed[] = [
                     'original_name' => $file->getClientOriginalName(),
                     'error_code' => 'PHOTO_SAVE_FAILED',
@@ -72,14 +57,33 @@ class PhotoBatchUploader
             }
         }
 
-        if (empty($created) && !empty($storedPaths)) {
-            Storage::disk($disk)->delete($storedPaths);
+        if (! $prepared) {
+            return ['created' => [], 'failed' => $failed];
         }
 
-        return [
-            'created' => $created,
-            'failed' => $failed,
-        ];
+        // Keep image conversion and object storage outside the series lock.
+        try {
+            [$created, $revision] = DB::transaction(function () use ($series, $prepared) {
+                $locked = Series::lockForUpdate()->findOrFail($series->id);
+                $created = [];
+                foreach ($prepared as $entry) {
+                    $photo = $locked->photos()->create($entry['attributes']);
+                    $this->storePreparedMetadata($photo, $entry['file'], $entry['metadata']);
+                    $created[] = $photo;
+                }
+                app(SeriesModeration::class)->photosChanged($locked, true);
+
+                return [$created, $locked->photos_revision];
+            });
+        } catch (Throwable $error) {
+            Storage::disk($disk)->delete(array_column(array_column($prepared, 'attributes'), 'path'));
+            throw $error;
+        }
+
+        // A newer batch supersedes this delayed job. An interrupted upload still completes.
+        ProcessSeries::dispatch($series->id, $revision)->delay($defer ? 120 : 0);
+
+        return ['created' => $created, 'failed' => $failed];
     }
 
     /**

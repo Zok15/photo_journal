@@ -2,18 +2,17 @@
 
 namespace App\Actions\Series;
 
-use App\Jobs\ModerateSeriesContent;
+use App\Jobs\ProcessSeries;
 use App\Models\Series;
 use App\Services\Series\SeriesCacheService;
+use Illuminate\Support\Facades\DB;
 
 class UpdateSeriesAction
 {
-    public function __construct(private SeriesCacheService $seriesCacheService)
-    {
-    }
+    public function __construct(private SeriesCacheService $seriesCacheService) {}
 
     /**
-     * @param array<string, mixed> $validated
+     * @param  array<string, mixed>  $validated
      * @return array{data:Series}
      */
     public function execute(Series $series, array $validated): array
@@ -21,35 +20,21 @@ class UpdateSeriesAction
         $requestedPublic = array_key_exists('is_public', $validated) ? (bool) $validated['is_public'] : null;
         unset($validated['is_public']);
 
-        $series->fill($validated);
+        $series = DB::transaction(function () use ($series, $validated, $requestedPublic) {
+            $locked = Series::lockForUpdate()->findOrFail($series->id);
+            $locked->fill($validated);
+            if ($requestedPublic === true && ! $locked->isPublished() && ! $locked->manuallyRejected()) {
+                $locked->requestModeration();
+                ProcessSeries::dispatch($locked->id, $locked->photos_revision, false);
+            } elseif ($requestedPublic === false && ! $locked->manuallyRejected()) {
+                $locked->is_public = false;
+                $locked->publication_status = Series::PUBLICATION_DRAFT;
+                $locked->publication_requested_at = null;
+            }
+            $locked->save();
 
-        if ($requestedPublic === true && ! $series->isPublished()) {
-            $series->forceFill([
-                'is_public' => false,
-                'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-                'moderation_status' => Series::MODERATION_PENDING,
-                'publication_requested_at' => now(),
-                'moderation_reason' => null,
-                'moderation_labels' => [],
-                'moderated_at' => null,
-                'moderated_by' => null,
-            ]);
-        }
-
-        if ($requestedPublic === false) {
-            $series->forceFill([
-                'is_public' => false,
-                'publication_status' => Series::PUBLICATION_DRAFT,
-                'publication_requested_at' => null,
-            ]);
-        }
-
-        $series->save();
-
-        if ($requestedPublic === true && (string) $series->publication_status === Series::PUBLICATION_PENDING_MODERATION) {
-            ModerateSeriesContent::dispatch($series->id)
-                ->onQueue((string) config('queue.moderation_queue', 'moderation'));
-        }
+            return $locked;
+        });
 
         $this->seriesCacheService->invalidateForSeries($series);
 

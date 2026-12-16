@@ -22,5 +22,9 @@ class AdminUserSeeder extends Seeder
         );
 
         $admin->assignRole($superAdmin);
+
+        if (app()->isLocal() && ! $admin->hasVerifiedEmail()) {
+            $admin->markEmailAsVerified();
+        }
     }
 }

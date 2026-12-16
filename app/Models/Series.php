@@ -17,6 +17,9 @@ class Series extends Model
     public const MODERATION_REJECTED = 'rejected';
     public const MODERATION_MANUAL_APPROVED = 'manual_approved';
 
+    protected $attributes = ['photos_revision' => 0];
+    protected $hidden = ['photos_revision'];
+
     protected $fillable = [
         'user_id',
         'title',
@@ -34,6 +37,7 @@ class Series extends Model
 
     protected $casts = [
         'is_public' => 'boolean',
+        'photos_revision' => 'integer',
         'moderation_labels' => 'array',
         'publication_requested_at' => 'datetime',
         'moderated_at' => 'datetime',
@@ -46,9 +50,7 @@ class Series extends Model
             $series->publication_status ??= $series->is_public
                 ? self::PUBLICATION_PUBLISHED
                 : self::PUBLICATION_DRAFT;
-            $series->moderation_status ??= $series->is_public
-                ? self::MODERATION_APPROVED
-                : self::MODERATION_APPROVED;
+            $series->moderation_status ??= self::MODERATION_APPROVED;
         });
 
         static::created(function (Series $series): void {
@@ -111,12 +113,34 @@ class Series extends Model
 
     public function tags()
     {
-        return $this->belongsToMany(Tag::class);
+        return $this->belongsToMany(Tag::class)
+            ->orderByPivot('source', 'desc')
+            ->orderByPivot('auto_position')
+            ->orderByPivot('id');
     }
 
     public function moderator()
     {
         return $this->belongsTo(User::class, 'moderated_by');
+    }
+
+    public function requestModeration(): void
+    {
+        $this->forceFill([
+            'is_public' => false,
+            'publication_status' => self::PUBLICATION_PENDING_MODERATION,
+            'moderation_status' => self::MODERATION_PENDING,
+            'publication_requested_at' => $this->publication_requested_at ?? now(),
+            'moderation_reason' => null,
+            'moderation_labels' => [],
+            'moderated_at' => null,
+            'moderated_by' => null,
+        ]);
+    }
+
+    public function manuallyRejected(): bool
+    {
+        return $this->moderation_status === self::MODERATION_REJECTED && $this->moderated_by !== null;
     }
 
     public function isPublished(): bool

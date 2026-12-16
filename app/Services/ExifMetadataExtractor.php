@@ -558,13 +558,6 @@ class ExifMetadataExtractor
             return $value;
         }
 
-        if (function_exists('iconv')) {
-            $converted = @iconv('UTF-8', 'UTF-8//IGNORE', $value);
-            if (is_string($converted) && $converted !== '' && preg_match('//u', $converted) === 1) {
-                return $converted;
-            }
-        }
-
         return '[binary:'.base64_encode($value).']';
     }
 }

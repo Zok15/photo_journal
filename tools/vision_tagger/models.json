@@ -1,0 +1,57 @@
+{
+  "notsosafety-small": {
+    "repo": "NotSoCompany/notsosafety-vision-small",
+    "revision": "db752a00ee2d3888ab04ad05bd8e2540372f2cca",
+    "file": "onnx/s1-v3-small.fp32.onnx",
+    "sha256": "95968a995a9388669024149f7967447dc23f9f377bd3d4ebd576f971b94e184f",
+    "notices": [
+      "LICENSE",
+      "NOTICE"
+    ],
+    "labels": [
+      "nudity/genitalia_male",
+      "nudity/genitalia_female",
+      "nudity/anus",
+      "nudity/breasts",
+      "sexual/act",
+      "sexual/semen",
+      "sexual/extreme_fetish",
+      "animal/sex_act",
+      "nudity/buttocks",
+      "sexual/suggestive",
+      "sexual/toys",
+      "animal/genitalia",
+      "violence/gore",
+      "violence/self_harm",
+      "violence/assault",
+      "violence/weapons",
+      "abuse/drugs",
+      "hate/symbols",
+      "medium/photo",
+      "medium/render_3d",
+      "medium/drawing",
+      "medium/doodle",
+      "context/fine_art",
+      "context/artistic_nude",
+      "context/medical",
+      "context/censored",
+      "subject/furry",
+      "subject/minor"
+    ]
+  },
+  "swiftformer-s": {
+    "repo": "OwenElliott/image-safety-classifier-s",
+    "revision": "68667681a0a99593d9d1abcc70d83b6a400e6406",
+    "file": "onnx/image-safety-classifier-s.onnx",
+    "sha256": "fef443ed68ae25ed693b6fef9e456071692ed3963cff4168acb39c3de6f017e7",
+    "notices": [
+      "LICENSE",
+      "LICENSE-APACHE-SwiftFormer"
+    ],
+    "labels": [
+      "nsfl",
+      "nsfw",
+      "sfw"
+    ]
+  }
+}

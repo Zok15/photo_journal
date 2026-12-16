@@ -15,7 +15,6 @@ return [
     'upload_min_dimension' => max(320, (int) env('PHOTO_UPLOAD_MIN_DIMENSION', 1200)),
     'upload_jpeg_quality_start' => max(40, min(100, (int) env('PHOTO_UPLOAD_JPEG_QUALITY_START', 96))),
     'upload_jpeg_quality_min' => max(25, min(95, (int) env('PHOTO_UPLOAD_JPEG_QUALITY_MIN', 70))),
-    'exif_enabled' => (bool) env('PHOTO_EXIF_ENABLED', true),
     // Max number of photos returned in series card preview on index endpoint.
     'series_preview_photos_limit' => max(1, (int) env('PHOTO_SERIES_PREVIEW_LIMIT', 18)),
 ];

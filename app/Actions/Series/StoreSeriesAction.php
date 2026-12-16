@@ -2,9 +2,6 @@
 
 namespace App\Actions\Series;
 
-use App\Jobs\ModerateSeriesContent;
-use App\Jobs\ProcessSeries;
-use App\Jobs\SyncSeriesAutoTags;
 use App\Models\Series;
 use App\Services\PhotoBatchUploader;
 use App\Services\Series\SeriesCacheService;
@@ -26,25 +23,18 @@ class StoreSeriesAction
     {
         $requestedPublic = (bool) ($validated['is_public'] ?? false);
 
-        $series = Series::create([
+        $series = new Series([
             'user_id' => $userId,
             'title' => $validated['title'],
             'description' => $validated['description'] ?? null,
             'is_public' => false,
-            'publication_status' => $requestedPublic
-                ? Series::PUBLICATION_PENDING_MODERATION
-                : Series::PUBLICATION_DRAFT,
-            'moderation_status' => $requestedPublic
-                ? Series::MODERATION_PENDING
-                : Series::MODERATION_APPROVED,
-            'publication_requested_at' => $requestedPublic ? now() : null,
-            'moderation_reason' => null,
-            'moderation_labels' => [],
-            'moderated_at' => null,
-            'moderated_by' => null,
         ]);
+        if ($requestedPublic) {
+            $series->requestModeration();
+        }
 
-        $uploadResult = $this->photoBatchUploader->uploadToSeries($series, $files, $disk);
+        $series->save();
+        $uploadResult = $this->photoBatchUploader->uploadToSeries($series, $files, $disk, $deferPostUploadJobs);
         $created = $uploadResult['created'];
         $failed = $uploadResult['failed'];
 
@@ -60,16 +50,7 @@ class StoreSeriesAction
             ];
         }
 
-        if (!$deferPostUploadJobs) {
-            ProcessSeries::dispatch($series->id);
-            SyncSeriesAutoTags::dispatch($series->id);
-
-            if ($requestedPublic) {
-                ModerateSeriesContent::dispatch($series->id)
-                    ->onQueue((string) config('queue.moderation_queue', 'moderation'));
-            }
-        }
-
+        $series->refresh();
         $this->seriesCacheService->invalidate($userId, (int) $series->id);
 
         return [

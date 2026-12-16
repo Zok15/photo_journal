@@ -3,20 +3,10 @@
 namespace App\Services\Series;
 
 use App\Models\Photo;
-use App\Models\Series;
 use Illuminate\Support\Facades\Storage;
 
 class SeriesPreviewGenerator
 {
-    public function generateForSeries(Series $series, string $disk): void
-    {
-        $series->loadMissing('photos:id,series_id,path,preview_path,mime');
-
-        foreach ($series->photos as $photo) {
-            $this->generateForPhoto($photo, $disk);
-        }
-    }
-
     public function generateForPhoto(Photo $photo, string $disk): void
     {
         $sourcePath = (string) ($photo->path ?? '');
@@ -25,10 +15,6 @@ class SeriesPreviewGenerator
         }
 
         $storage = Storage::disk($disk);
-        if (! $storage->exists($sourcePath)) {
-            return;
-        }
-
         if (! function_exists('imagecreatefromstring') || ! function_exists('imagewebp')) {
             return;
         }
@@ -38,13 +24,13 @@ class SeriesPreviewGenerator
             return;
         }
 
-        if ((string) $photo->preview_path === $targetPath && $storage->exists($targetPath)) {
-            return;
-        }
-
         try {
             $binary = $storage->get($sourcePath);
         } catch (\Throwable) {
+            return;
+        }
+
+        if (! $binary) {
             return;
         }
 
@@ -54,7 +40,9 @@ class SeriesPreviewGenerator
         }
 
         try {
-            $storage->put($targetPath, $previewBinary);
+            if (! $storage->put($targetPath, $previewBinary)) {
+                return;
+            }
         } catch (\Throwable) {
             return;
         }

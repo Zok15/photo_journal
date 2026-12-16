@@ -2,8 +2,10 @@
 
 namespace App\Jobs;
 
+use App\Actions\SeriesPhoto\RebuildSeriesTagsAction;
 use App\Events\SeriesUploaded;
 use App\Models\Series;
+use App\Services\Series\SeriesModeration;
 use App\Services\Series\SeriesPreviewGenerator;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -11,51 +13,80 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 
-/**
- * Фоновая обработка серии после загрузки.
- */
 class ProcessSeries implements ShouldQueue
 {
-    use Dispatchable;
-    use InteractsWithQueue;
-    use Queueable;
-    use SerializesModels;
+    use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    /**
-     * Preview generation can run for large batches and exceed default 60s.
-     */
     public int $timeout = 1200;
+    public int $tries = 5;
+    public array $backoff = [15, 60, 120, 300];
 
-    public function __construct(public int $seriesId)
+    // Defaults must also exist when unserializing jobs queued before the migration.
+    public int $revision = 0;
+    public bool $upload = true;
+    public int $cursor = 0;
+    public array $scores = [];
+
+    private const BATCH = 24;
+
+    public function __construct(public int $seriesId, int $revision = 0, bool $upload = true, int $cursor = 0, array $scores = [])
     {
+        $this->revision = $revision;
+        $this->upload = $upload;
+        $this->cursor = $cursor;
+        $this->scores = $scores;
+        $this->onQueue(config('queue.moderation_queue'));
+        $this->afterCommit();
     }
 
     public function handle(): void
     {
-        $series = Series::query()->findOrFail($this->seriesId);
-
-        // Флаги позволяют включать/выключать этапы без изменения кода.
-        if ((bool) config('photo_processing.preview_enabled', true)) {
-            $this->generatePreviews($series);
+        $series = Series::where('photos_revision', $this->revision)->find($this->seriesId);
+        if (! $series) {
+            return;
         }
 
-        if ((bool) config('photo_processing.exif_enabled', true)) {
-            $this->extractExif($series);
+        if ($this->upload) {
+            // Complete delivery before starting the independently retried inference job.
+            if (config('photo_processing.preview_enabled')) {
+                $previews = app(SeriesPreviewGenerator::class);
+                foreach ($series->photos()->whereNull('preview_path')->lazyById(100) as $photo) {
+                    $previews->generateForPhoto($photo, config('filesystems.default'));
+                }
+            }
+            if (! Series::whereKey($series->id)->where('photos_revision', $this->revision)->exists()) {
+                return;
+            }
+            event(new SeriesUploaded($series));
+            self::dispatch($series->id, $this->revision, false);
+            return;
         }
 
-        // После обработки публикуем доменное событие.
-        event(new SeriesUploaded($series));
+        $tags = app(RebuildSeriesTagsAction::class);
+        $cursor = $this->scores ? $this->cursor : 0;
+        $photos = $series->photos()->where('id', '>', $cursor)->with(['metadata', 'moderation'])
+            ->orderBy('id')->limit(self::BATCH + 1)->get();
+        $scores = $this->scores;
+        foreach ($photos->take(self::BATCH) as $photo) {
+            $tags->accumulate($scores, $photo);
+            $cursor = $photo->id;
+        }
+        if ($photos->count() > self::BATCH) {
+            self::dispatch($series->id, $this->revision, false, $cursor, $scores);
+            return;
+        }
+
+        $tags->save($series, $scores);
+        $moderation = app(SeriesModeration::class);
+        if (config('vision.enabled')) {
+            $moderation->finish($series);
+        } else {
+            $moderation->unavailable($this->seriesId, $this->revision);
+        }
     }
 
-    private function generatePreviews(Series $series): void
+    public function failed(\Throwable $error): void
     {
-        $disk = (string) config('filesystems.default');
-        app(SeriesPreviewGenerator::class)->generateForSeries($series, $disk);
-    }
-
-    private function extractExif(Series $series): void
-    {
-        // Placeholder for staged EXIF extraction rollout.
-        unset($series);
+        app(SeriesModeration::class)->unavailable($this->seriesId, $this->revision);
     }
 }

@@ -2,19 +2,18 @@
 
 namespace Tests\Feature;
 
-use App\Jobs\ModerateSeriesContent;
-use App\Models\Photo;
+use App\Jobs\ProcessSeries;
 use App\Models\Series;
-use App\Models\Tag;
 use App\Models\User;
-use App\Services\PhotoAutoTagger;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
+use UnexpectedValueException;
 
 class SeriesModerationApiTest extends TestCase
 {
@@ -25,8 +24,6 @@ class SeriesModerationApiTest extends TestCase
         parent::setUp();
 
         config()->set('vision.enabled', false);
-        // Keep legacy moderation behavior in existing tests unless a test overrides it.
-        config()->set('moderation.consensus_min_distinct_photos', 1);
     }
 
     public function test_store_public_series_goes_to_pending_moderation(): void
@@ -55,7 +52,7 @@ class SeriesModerationApiTest extends TestCase
             'moderation_status' => Series::MODERATION_PENDING,
         ]);
 
-        Queue::assertPushed(ModerateSeriesContent::class, 1);
+        Queue::assertPushed(ProcessSeries::class, 1);
     }
 
     public function test_public_endpoints_exclude_pending_series(): void
@@ -218,685 +215,248 @@ class SeriesModerationApiTest extends TestCase
         $this->postJson("/api/v1/admin/series/{$series->slug}/publish")->assertForbidden();
     }
 
-    public function test_moderation_rejects_series_when_blocked_safety_tag_detected(): void
+    private function pending(int $count = 1): Series
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Potentially unsafe',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
+        Queue::fake();
+        Storage::fake('local');
+        config(['filesystems.default' => 'local', 'vision.enabled' => true, 'vision.url' => 'http://vision/tag']);
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
+        $series = Series::create(['user_id' => $user->id, 'title' => 'Review']);
+        $series->requestModeration();
+        $series->save();
+        for ($i = 1; $i <= $count; $i++) {
+            $path = "$i.jpg";
+            Storage::disk('local')->put($path, $path);
+            $series->photos()->create(['path' => $path, 'original_name' => $path]);
+        }
 
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/unsafe.jpg',
-            'original_name' => 'unsafe.jpg',
-            'size' => 12345,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['femaleBreast', 'sexualContent', 'outdoor']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-
-        $this->assertSame(Series::PUBLICATION_REJECTED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_REJECTED, $series->moderation_status);
-        $this->assertFalse((bool) $series->is_public);
-        $this->assertContains('femaleBreast', (array) $series->moderation_labels);
+        return $series;
     }
 
-    public function test_moderation_does_not_reject_context_sensitive_tag_without_human_or_support_context(): void
+    private function prediction(float $score): array
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Night scene',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
+        $scores = array_fill_keys(config('moderation.labels'), 0);
+        $scores['sexual/act'] = $score;
+        $scores['violence/weapons'] = 1;
 
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/night-scene.jpg',
-            'original_name' => 'night-scene.jpg',
-            'size' => 12345,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['nudity', 'night']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
+        return ['tags' => ['bird'], 'scores' => ['bird' => 0.99], 'moderation' => [
+            'model' => config('moderation.model'), 'version' => config('moderation.revision'), 'scores' => $scores,
+        ]];
     }
 
-    public function test_moderation_does_not_auto_approve_when_vision_is_enabled_but_unhealthy(): void
+    public function test_last_photo_blocks_and_deleting_it_reuses_remaining_results(): void
     {
-        config()->set('vision.enabled', true);
-        config()->set('vision.url', 'http://127.0.0.1:65530/tag');
-
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Vision unavailable',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/vision-unhealthy.jpg',
-            'original_name' => 'vision-unhealthy.jpg',
-            'size' => 12345,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldNotReceive('detectTagsForModeration');
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-
-        $this->assertSame(Series::PUBLICATION_PENDING_MODERATION, $series->publication_status);
-        $this->assertSame(Series::MODERATION_PENDING, $series->moderation_status);
-        $this->assertFalse((bool) $series->is_public);
+        $series = $this->pending(25);
+        Http::fake(['*/tag' => Http::sequence()->push($this->prediction(0))->push($this->prediction(1))]);
+        for ($i = 2; $i <= 24; $i++) {
+            Storage::disk('local')->put("$i.jpg", '1.jpg');
+        }
+        (new ProcessSeries($series->id, 0, false))->handle();
+        $this->assertSame('pending_moderation', $series->refresh()->publication_status);
+        Queue::assertPushed(ProcessSeries::class, fn ($job) => $job->cursor === 24);
+        $next = Queue::pushed(ProcessSeries::class)->first();
+        unserialize(serialize($next))->handle();
+        $this->assertSame(['sexual/act'], $series->refresh()->moderation_labels);
+        $this->assertFalse($series->isPublished());
+        $this->getJson("/api/v1/series/{$series->id}?include_photos=1&photos_limit=1")
+            ->assertOk()->assertJsonPath('data.blocked_photos.0.id', 25);
+        $this->assertNotContains('sexual/act', $series->tags()->pluck('name'));
+        $this->deleteJson("/api/v1/series/{$series->id}/photos/25")->assertSuccessful();
+        $this->assertDatabaseMissing('photo_moderations', ['photo_id' => 25]);
+        (new ProcessSeries($series->id, 1, false))->handle();
+        $this->assertTrue($series->refresh()->isPublished());
+        Http::assertSentCount(2);
     }
 
-    public function test_moderation_suppresses_single_photo_safety_label_when_consensus_required(): void
+    public function test_owner_can_remove_all_rejected_photos_once_across_preview_pages(): void
     {
-        config()->set('moderation.consensus_min_distinct_photos', 2);
-        config()->set('moderation.consensus_required_labels', ['nsfw', 'gore', 'selfHarm', 'nudity']);
+        $series = $this->pending(4);
+        Http::fake(['*/tag' => Http::sequence()->push($this->prediction(1))->push($this->prediction(0))
+            ->push($this->prediction(1))->push($this->prediction(0))]);
+        foreach ($series->photos as $photo) {
+            $photo->update(['preview_path' => "preview-$photo->id.jpg", 'sort_order' => $photo->id]);
+            Storage::disk('local')->put($photo->preview_path, $photo->path);
+        }
+        (new ProcessSeries($series->id, 0, false))->handle();
+        $series->photos[2]->moderation->update(['manual_status' => 'approved']);
+        $series->photos[3]->moderation->update(['manual_status' => 'rejected']);
 
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Festival false positive guard',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
+        $url = "/api/v1/series/{$series->id}";
+        $blocked = $this->getJson("$url?include_photos=1&photos_limit=1")->assertOk()->json('data.blocked_photos');
+        $this->assertSame([1, 4], array_column($blocked, 'id'));
+        foreach ($blocked as $photo) {
+            $this->assertStringContainsString("preview-{$photo['id']}.jpg", $photo['preview_url']);
+            $this->assertArrayNotHasKey('path', $photo);
+        }
 
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/festival-1.jpg',
-            'original_name' => 'festival-1.jpg',
-            'size' => 12345,
-            'mime' => 'image/jpeg',
-        ]);
+        $endpoint = "$url/photos/rejected";
+        $this->deleteJson($endpoint, ['photo_ids' => [1, 3]])->assertConflict();
+        $this->deleteJson($endpoint, ['photo_ids' => [1]])->assertConflict();
+        $this->assertSame(4, $series->photos()->count());
+        Queue::assertNotPushed(ProcessSeries::class);
 
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['nsfw', 'gore', 'nudity', 'selfHarm', 'outdoorScene']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
+        $this->deleteJson($endpoint, ['photo_ids' => [4, 1]])->assertNoContent();
+        $this->assertSame([2, 3], $series->photos()->orderBy('id')->pluck('id')->all());
+        Storage::disk('local')->assertMissing(['1.jpg', '4.jpg', 'preview-1.jpg', 'preview-4.jpg']);
+        Storage::disk('local')->assertExists(['2.jpg', '3.jpg', 'preview-2.jpg', 'preview-3.jpg']);
+        $this->assertDatabaseCount('photo_moderations', 2);
+        Queue::assertPushed(ProcessSeries::class, 1);
+        (new ProcessSeries($series->id, 1, false))->handle();
+        $this->assertTrue($series->refresh()->isPublished());
+        Http::assertSentCount(4);
     }
 
-    public function test_moderation_does_not_reject_direct_contextual_risk_without_support_tags(): void
+    public function test_only_owner_can_delete_rejected_photos_and_empty_series_becomes_draft(): void
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Safe series',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/safe.jpg',
-            'original_name' => 'safe.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['sexualContent', 'outdoorScene', 'portrait']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
+        $series = $this->pending(2);
+        Http::fake(['*/tag' => Http::response($this->prediction(1))]);
+        (new ProcessSeries($series->id, 0, false))->handle();
+        $endpoint = "/api/v1/series/{$series->id}/photos/rejected";
+        $payload = ['photo_ids' => [1, 2]];
+        $moderator = User::factory()->create();
+        Role::firstOrCreate(['name' => 'moderator', 'guard_name' => 'web']);
+        $moderator->assignRole('moderator');
+        Sanctum::actingAs($moderator);
+        $this->deleteJson($endpoint, $payload)->assertForbidden();
+        Sanctum::actingAs($series->user);
+        $this->deleteJson($endpoint, ['photo_ids' => []])->assertUnprocessable();
+        $this->deleteJson($endpoint, $payload)->assertNoContent();
+        $this->assertSame('draft', $series->refresh()->publication_status);
+        $this->assertSame(0, $series->photos()->count());
     }
 
-    public function test_moderation_does_not_reject_non_direct_contextual_risk_tags_in_benign_context(): void
+    public function test_changes_to_thresholds_reuse_predictions_and_stale_jobs_cannot_publish(): void
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Suspicious series',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/suspicious-1.jpg',
-            'original_name' => 'suspicious-1.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/suspicious-2.jpg',
-            'original_name' => 'suspicious-2.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $riskA = Tag::query()->firstOrCreate(['name' => 'weapon']);
-        $riskB = Tag::query()->firstOrCreate(['name' => 'violence']);
-        $series->tags()->syncWithoutDetaching([
-            $riskA->id => ['source' => 'auto'],
-            $riskB->id => ['source' => 'auto'],
-        ]);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->twice()
-            ->andReturn(
-                ['weapon', 'flower'],
-                ['violence', 'plant']
-            );
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
+        $series = $this->pending();
+        Http::fake(['*/tag' => Http::response($this->prediction(0.8))]);
+        (new ProcessSeries($series->id, 0, false))->handle();
+        $this->assertTrue($series->refresh()->isPublished());
+        config(['moderation.thresholds' => ['sexual/act' => 0.8]]);
+        $this->artisan('moderation:recheck', ['series' => $series->slug])->assertSuccessful();
+        (new ProcessSeries($series->id, 0, false))->handle();
+        $this->assertSame('rejected', $series->refresh()->publication_status);
+        $this->post("/api/v1/series/{$series->id}/photos", [
+            'photos' => [$this->fakeImage('extra.jpg')], 'defer_post_upload_jobs' => 1,
+        ])->assertCreated();
+        (new ProcessSeries($series->id, 0, false))->handle();
+        $this->assertSame('pending_moderation', $series->refresh()->publication_status);
+        Http::assertSentCount(1);
     }
 
-    public function test_moderation_does_not_reject_human_required_contextual_risk_without_human_context(): void
+    public function test_manual_photo_decisions_are_private_and_series_rejection_survives_reprocessing(): void
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'No evidence',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/no-evidence.jpg',
-            'original_name' => 'no-evidence.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['pornography', 'night']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
+        $series = $this->pending();
+        Http::fake(['*/tag' => Http::response($this->prediction(1))]);
+        $job = new ProcessSeries($series->id, 0, false);
+        $job->handle();
+        $url = "/api/v1/series/{$series->slug}?include_photos=1";
+        $admin = "/api/v1/admin/series/{$series->slug}";
+        $endpoint = "$admin/photos/1/moderation";
+        $this->getJson($url)->assertOk()->assertJsonPath('data.photos.0.review.reasons', ['sexual/act'])
+            ->assertJsonMissingPath('data.photos.0.review.scores')->assertJsonMissingPath('data.photos.0.moderation');
+        $this->patchJson($endpoint, ['status' => 'approved'])->assertForbidden();
+        $moderator = User::factory()->create();
+        Role::firstOrCreate(['name' => 'moderator', 'guard_name' => 'web']);
+        $moderator->assignRole('moderator');
+        Sanctum::actingAs($moderator);
+        $this->getJson($url)->assertJsonPath('data.photos.0.review.scores.sexual/act', 1);
+        $this->patchJson("$admin/photos/999/moderation", ['status' => 'approved'])->assertNotFound();
+        $this->patchJson($endpoint, ['status' => 'approved'])->assertOk();
+        $this->assertTrue($series->refresh()->isPublished());
+        $this->assertDatabaseHas('photo_moderations', ['status' => 'rejected', 'manual_status' => 'approved']);
+        Sanctum::actingAs(User::factory()->create());
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.photos.0.review')->assertJsonMissingPath('data.blocked_photos');
+        $this->getJson("/api/v1/public/series/{$series->slug}")->assertOk()->assertJsonMissingPath('data.photos.0.review');
+        Sanctum::actingAs($moderator);
+        $this->patchJson($endpoint, ['status' => 'rejected'])->assertOk();
+        $this->assertFalse($series->refresh()->isPublished());
+        $this->postJson("$admin/reject")->assertOk();
+        $this->patchJson($endpoint, ['status' => 'approved'])->assertOk();
+        $job->handle();
+        $this->assertTrue($series->refresh()->manuallyRejected());
+        $this->assertFalse($series->isPublished());
     }
 
-    public function test_moderation_does_not_reject_nsfw_with_human_context_without_direct_support(): void
+    public function test_adding_a_deferred_batch_hides_a_published_series_immediately(): void
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Festival scene',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
+        $series = $this->pending();
+        Http::fake(['*/tag' => Http::response($this->prediction(0))]);
+        (new ProcessSeries($series->id, 0, false))->handle();
+        $this->assertTrue($series->refresh()->isPublished());
+        $this->post("/api/v1/series/{$series->id}/photos", [
+            'photos' => [$this->fakeImage('new.jpg')], 'defer_post_upload_jobs' => 1,
+        ])->assertCreated();
+        $this->getJson("/api/v1/public/series/{$series->slug}")->assertNotFound();
+        $this->assertSame('pending_moderation', $series->refresh()->publication_status);
+        Queue::assertPushed(ProcessSeries::class, fn ($job) => $job->revision === 1 && $job->delay === 120);
 
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/festival-scene.jpg',
-            'original_name' => 'festival-scene.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['nsfw', 'person', 'fire', 'crowd']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
-        $this->assertSame([], (array) $series->moderation_labels);
+        // No final upload request arrives. The delayed job must complete the series.
+        Queue::pushed(ProcessSeries::class)->first()->handle();
+        Queue::pushed(ProcessSeries::class)->last()->handle();
+        $this->assertTrue($series->refresh()->isPublished());
+        $this->assertDatabaseCount('photo_moderations', 2);
     }
 
-    public function test_moderation_does_not_reject_gore_without_harm_support_in_human_scene(): void
+    public function test_disabled_vision_returns_pending_series_to_draft_without_publishing(): void
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Fire show',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/fire-show.jpg',
-            'original_name' => 'fire-show.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['gore', 'person', 'fire', 'crowd']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
-        $this->assertSame([], (array) $series->moderation_labels);
+        $series = $this->pending();
+        config(['vision.enabled' => false]);
+        (new ProcessSeries($series->id, 0, false))->handle();
+        $this->assertSame('draft', $series->refresh()->publication_status);
+        $this->assertFalse($series->is_public);
+        $this->getJson("/api/v1/series/{$series->id}?include_photos=1")
+            ->assertOk()->assertJsonPath('data.moderation_reason', 'moderation_unavailable');
     }
 
-    public function test_moderation_rejects_gore_when_harm_support_tag_is_present(): void
+    public function test_preview_survives_failed_inference_and_stale_failure_is_ignored(): void
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Actual harm evidence',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/actual-harm.jpg',
-            'original_name' => 'actual-harm.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['gore', 'blood', 'person']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_REJECTED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_REJECTED, $series->moderation_status);
-        $this->assertFalse((bool) $series->is_public);
-        $this->assertContains('gore', (array) $series->moderation_labels);
+        $series = $this->pending();
+        config(['photo_processing.preview_enabled' => true]);
+        Storage::disk('local')->put('1.jpg', $this->fakeImage('one.png')->get());
+        (new ProcessSeries($series->id))->handle();
+        $preview = $series->photos()->first()->preview_path;
+        Storage::disk('local')->assertExists($preview);
+        $error = new \RuntimeException('offline');
+        (new ProcessSeries($series->id, 1, false))->failed($error);
+        $this->assertSame('pending_moderation', $series->refresh()->publication_status);
+        Queue::pushed(ProcessSeries::class)->first()->failed($error);
+        $this->assertSame('draft', $series->refresh()->publication_status);
+        Storage::disk('local')->assertExists($preview);
     }
 
-    public function test_moderation_rejects_human_required_contextual_risk_when_direct_risk_is_present(): void
+    public function test_jobs_serialized_before_upgrade_can_still_run(): void
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Adult risk combo',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/adult-risk-combo.jpg',
-            'original_name' => 'adult-risk-combo.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['pornography', 'adultContent']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_REJECTED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_REJECTED, $series->moderation_status);
-        $this->assertFalse((bool) $series->is_public);
-        $this->assertContains('pornography', (array) $series->moderation_labels);
+        $series = $this->pending();
+        Http::fake(['*/tag' => Http::response($this->prediction(0))]);
+        foreach ([ProcessSeries::class, \App\Jobs\ModerateSeriesContent::class, \App\Jobs\SyncSeriesAutoTags::class] as $class) {
+            $job = unserialize(sprintf('O:%d:"%s":1:{s:8:"seriesId";i:%d;}', strlen($class), $class, $series->id));
+            $this->assertSame($class === ProcessSeries::class, $job->upload);
+            $job->handle();
+        }
+        $this->assertTrue($series->refresh()->isPublished());
+        Http::assertSentCount(1);
     }
 
-    public function test_moderation_does_not_reject_weapon_without_human_context_even_with_direct_risk_noise(): void
+    public function test_wrong_model_never_creates_a_clean_result(): void
     {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Weapon noise',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/weapon-noise.jpg',
-            'original_name' => 'weapon-noise.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['weapon', 'sexualContent', 'drink']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
-    }
-
-    public function test_moderation_is_not_suppressed_by_series_search_tags(): void
-    {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Search tags do not affect moderation',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/manual-tags.jpg',
-            'original_name' => 'manual-tags.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $flower = Tag::query()->firstOrCreate(['name' => 'flower']);
-        $bird = Tag::query()->firstOrCreate(['name' => 'bird']);
-        $series->tags()->syncWithoutDetaching([
-            $flower->id => ['source' => 'manual'],
-            $bird->id => ['source' => 'manual'],
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['adultContent', 'nude']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_REJECTED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_REJECTED, $series->moderation_status);
-        $this->assertFalse((bool) $series->is_public);
-        $this->assertContains('adultContent', (array) $series->moderation_labels);
-    }
-
-    public function test_moderation_does_not_reject_direct_contextual_risk_with_only_closeup_support(): void
-    {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Direct risk',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/direct-risk.jpg',
-            'original_name' => 'direct-risk.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['adultContent', 'closeup']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
-    }
-
-    public function test_moderation_does_not_reject_weapon_with_human_context(): void
-    {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Violence with people',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/violence.jpg',
-            'original_name' => 'violence.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['weapon', 'people', 'street']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
-    }
-
-    public function test_sync_tags_rejects_already_published_series_on_hard_nsfw_tag(): void
-    {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Published series',
-            'is_public' => true,
-            'publication_status' => Series::PUBLICATION_PUBLISHED,
-            'moderation_status' => Series::MODERATION_APPROVED,
-        ]);
-
-        app(PhotoAutoTagger::class)->syncSeriesTags($series, ['femaleBreast', 'portrait'], true);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_REJECTED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_REJECTED, $series->moderation_status);
-        $this->assertFalse((bool) $series->is_public);
-        $this->assertContains('femaleBreast', (array) $series->moderation_labels);
-    }
-
-    public function test_sync_tags_does_not_override_manual_approved_series(): void
-    {
-        $admin = User::factory()->create();
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Manual approved series',
-            'is_public' => true,
-            'publication_status' => Series::PUBLICATION_PUBLISHED,
-            'moderation_status' => Series::MODERATION_MANUAL_APPROVED,
-            'moderated_by' => $admin->id,
-            'moderated_at' => now(),
-        ]);
-
-        app(PhotoAutoTagger::class)->syncSeriesTags($series, ['femaleBreast', 'portrait'], true);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_MANUAL_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
-    }
-
-    public function test_moderation_ignores_context_sensitive_tag_in_wildlife_context(): void
-    {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Birds',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/bird.jpg',
-            'original_name' => 'bird.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['femaleBreast', 'bird', 'hawk']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
-    }
-
-    public function test_moderation_ignores_context_sensitive_tag_in_flower_context(): void
-    {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Flowers',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/flower.jpg',
-            'original_name' => 'flower.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['nude', 'flower', 'plant']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_PUBLISHED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_APPROVED, $series->moderation_status);
-        $this->assertTrue((bool) $series->is_public);
-    }
-
-    public function test_moderation_does_not_ignore_context_sensitive_tag_when_human_context_present(): void
-    {
-        $author = User::factory()->create();
-        $series = Series::query()->create([
-            'user_id' => $author->id,
-            'title' => 'Human',
-            'is_public' => false,
-            'publication_status' => Series::PUBLICATION_PENDING_MODERATION,
-            'moderation_status' => Series::MODERATION_PENDING,
-        ]);
-
-        Photo::query()->create([
-            'series_id' => $series->id,
-            'path' => 'photos/series/human.jpg',
-            'original_name' => 'human.jpg',
-            'size' => 1000,
-            'mime' => 'image/jpeg',
-        ]);
-
-        $mock = \Mockery::mock(PhotoAutoTagger::class);
-        $mock->shouldReceive('detectTagsForModeration')
-            ->once()
-            ->andReturn(['nude', 'person', 'portrait']);
-        $this->app->instance(PhotoAutoTagger::class, $mock);
-
-        (new ModerateSeriesContent($series->id))->handle($mock);
-
-        $series->refresh();
-        $this->assertSame(Series::PUBLICATION_REJECTED, $series->publication_status);
-        $this->assertSame(Series::MODERATION_REJECTED, $series->moderation_status);
-        $this->assertFalse((bool) $series->is_public);
-        $this->assertContains('nude', (array) $series->moderation_labels);
+        $series = $this->pending();
+        $response = $this->prediction(0);
+        $response['moderation']['version'] = 'wrong';
+        Http::fake(['*/tag' => Http::response($response)]);
+        try {
+            (new ProcessSeries($series->id, 0, false))->handle();
+            $this->fail('Invalid model accepted');
+        } catch (UnexpectedValueException) {
+            $this->assertDatabaseCount('photo_moderations', 0);
+            $this->assertSame('pending_moderation', $series->refresh()->publication_status);
+        }
     }
 
     private function fakeImage(string $name): UploadedFile
     {
         $png = base64_decode(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7YfU8AAAAASUVORK5CYII=',
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAA7EAAAOxAGVKw4bAAAADElEQVQImWNgYGAAAAAEAAGjChXjAAAAAElFTkSuQmCC',
             true
         );
 

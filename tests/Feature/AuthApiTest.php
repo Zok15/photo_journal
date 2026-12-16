@@ -25,7 +25,7 @@ class AuthApiTest extends TestCase
             'name' => 'Alice',
             'email' => 'alice@example.com',
             'password' => 'password123',
-        ]);
+        ], ['Accept-Language' => '']);
 
         $response->assertCreated();
         $response->assertJsonStructure(['token', 'user' => ['id', 'name', 'email']]);

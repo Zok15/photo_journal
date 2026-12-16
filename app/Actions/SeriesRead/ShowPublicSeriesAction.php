@@ -51,6 +51,7 @@ class ShowPublicSeriesAction
 
         $series->loadCount('photos')->load(['tags', 'user:id,name']);
         $data = $series->toArray();
+        unset($data['moderation_labels'], $data['moderation_reason'], $data['moderated_by']);
         $data['owner_name'] = (string) ($series->user?->name ?? '');
         $data['taken_at'] = DB::table('photos')
             ->leftJoin('photo_metadata', 'photo_metadata.photo_id', '=', 'photos.id')

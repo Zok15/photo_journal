@@ -44,6 +44,7 @@ Route::prefix('v1')->group(function () {
         Route::get('series/{series}/photos/{photo}/download', [SeriesPhotoController::class, 'download']);
         Route::get('series/{series}/photos/{photo}', [SeriesPhotoController::class, 'show']);
         Route::patch('series/{series}/photos/{photo}', [SeriesPhotoController::class, 'update']);
+        Route::delete('series/{series}/photos/rejected', [SeriesPhotoController::class, 'destroyRejected']);
         Route::delete('series/{series}/photos/{photo}', [SeriesPhotoController::class, 'destroy']);
 
         Route::get('tags', [TagController::class, 'index']);
@@ -52,6 +53,8 @@ Route::prefix('v1')->group(function () {
 
         Route::prefix('admin')->group(function () {
             Route::get('series', [AdminSeriesModerationController::class, 'index']);
+            Route::patch('series/{series}/photos/{photo}/moderation', [AdminSeriesModerationController::class, 'reviewPhoto'])->whereNumber('photo');
+            Route::post('series/{series}/reject', [AdminSeriesModerationController::class, 'reject']);
             Route::post('series/{series}/publish', [AdminSeriesModerationController::class, 'publish']);
         });
     });

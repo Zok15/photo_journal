@@ -27,7 +27,9 @@ class FrontendDemoSeeder extends Seeder
             ]
         );
 
-        $photo = Photo::query()->firstOrCreate(
+        $series->ensureSlug();
+
+        Photo::query()->firstOrCreate(
             [
                 'series_id' => $series->id,
                 'path' => 'photos/series/demo/city-lights-1.jpg',
@@ -43,6 +45,6 @@ class FrontendDemoSeeder extends Seeder
             fn (string $name) => Tag::query()->firstOrCreate(['name' => $name])
         );
 
-        $photo->tags()->syncWithoutDetaching($tags->pluck('id')->all());
+        $series->tags()->syncWithoutDetaching($tags->pluck('id')->all());
     }
 }
