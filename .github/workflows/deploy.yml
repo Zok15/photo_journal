@@ -126,7 +126,11 @@ jobs:
             exit 1
           fi
 
-          if php -m | grep -qi '^gd$'; then
+          php_has_gd() {
+            php -r 'exit(extension_loaded("gd") ? 0 : 1);'
+          }
+
+          if php_has_gd; then
             echo "PHP GD extension is already enabled."
           else
             echo "PHP GD extension is missing. Installing..."
@@ -144,7 +148,7 @@ jobs:
               $SUDO apt-get install -y php-gd
             fi
 
-            if ! php -m | grep -qi '^gd$'; then
+            if ! php_has_gd; then
               echo "PHP GD extension installation failed."
               exit 1
             fi
