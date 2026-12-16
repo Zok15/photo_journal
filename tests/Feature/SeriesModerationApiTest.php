@@ -288,6 +288,8 @@ class SeriesModerationApiTest extends TestCase
         foreach ($blocked as $photo) {
             $this->assertStringContainsString("preview-{$photo['id']}.jpg", $photo['preview_url']);
             $this->assertArrayNotHasKey('path', $photo);
+            $this->assertArrayNotHasKey('scores', $photo['review']);
+            $this->assertSame($photo['id'] === 1 ? ['sexual/act'] : ['manual'], $photo['review']['reasons']);
         }
 
         $endpoint = "$url/photos/rejected";
@@ -344,6 +346,33 @@ class SeriesModerationApiTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_moderator_can_review_rejections_inside_and_outside_the_grid(): void
+    {
+        $series = $this->pending(2);
+        $series->photos[0]->update(['sort_order' => 1]);
+        Http::fake(['*/tag' => Http::response($this->prediction(1))]);
+        (new ProcessSeries($series->id, 0, false))->handle();
+
+        $moderator = User::factory()->create();
+        $moderator->assignRole(Role::firstOrCreate(['name' => 'moderator', 'guard_name' => 'web']));
+        Sanctum::actingAs($moderator);
+        $url = "/api/v1/series/{$series->slug}?include_photos=1&photos_limit=1";
+        $response = $this->getJson($url)->assertOk()->assertJsonCount(1, 'data.photos')
+            ->assertJsonPath('data.photos.0.id', 1)
+            ->assertJsonMissingPath('data.photos.0.review.scores')
+            ->assertJsonCount(2, 'data.blocked_photos');
+        foreach ($response->json('data.blocked_photos') as $photo) {
+            $this->assertSame('rejected', $photo['review']['status']);
+            $this->assertSame(1, $photo['review']['scores']['sexual/act']);
+            $this->patchJson("/api/v1/admin/series/{$series->slug}/photos/{$photo['id']}/moderation", [
+                'status' => 'approved',
+            ])->assertOk();
+        }
+        $this->assertTrue($series->refresh()->isPublished());
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.blocked_photos')
+            ->assertJsonMissingPath('data.photos.0.review.scores');
+    }
+
     public function test_manual_photo_decisions_are_private_and_series_rejection_survives_reprocessing(): void
     {
         $series = $this->pending();
@@ -360,7 +389,9 @@ class SeriesModerationApiTest extends TestCase
         Role::firstOrCreate(['name' => 'moderator', 'guard_name' => 'web']);
         $moderator->assignRole('moderator');
         Sanctum::actingAs($moderator);
-        $this->getJson($url)->assertJsonPath('data.photos.0.review.scores.sexual/act', 1);
+        $this->getJson($url)->assertOk()
+            ->assertJsonMissingPath('data.photos.0.review.scores')
+            ->assertJsonPath('data.blocked_photos.0.review.scores.sexual/act', 1);
         $this->patchJson("$admin/photos/999/moderation", ['status' => 'approved'])->assertNotFound();
         $this->patchJson($endpoint, ['status' => 'approved'])->assertOk();
         $this->assertTrue($series->refresh()->isPublished());

@@ -21,7 +21,6 @@ class ShowSeriesAction
      */
     public function execute(Request $request, Series $series, array $validated): JsonResponse
     {
-        $canReview = $request->user()->can('manualPublish', $series);
         $canInspect = $request->user()->can('update', $series);
         $statusOnly = (bool) ($validated['status_only'] ?? false);
         $includeBlockingTags = (bool) ($validated['include_blocking_tags'] ?? false);
@@ -53,18 +52,19 @@ class ShowSeriesAction
             $limit = $validated['photos_limit'] ?? 30;
             $disk = (string) config('filesystems.default');
 
+            $summary = 'moderation:photo_id,status,manual_status,reasons';
             $series->load([
                 'photos' => fn ($query) => $query
-                    ->with($canInspect ? ['metadata', 'moderation'] : ['metadata'])
+                    ->with($canInspect ? ['metadata', $summary] : ['metadata'])
                     ->orderByRaw('sort_order IS NULL')
                     ->orderBy('sort_order')
                     ->latest()
                     ->limit($limit),
             ]);
 
-            $series->photos->each(function ($photo) use ($disk, $canReview, $canInspect): void {
+            $series->photos->each(function ($photo) use ($disk, $canInspect): void {
                 if ($canInspect && ($row = $photo->moderation)) {
-                    $photo->setAttribute('review', $row->review($canReview));
+                    $photo->setAttribute('review', $row->review(false));
                 }
 
                 $photo->setAttribute('preview_url', $this->seriesPhotoUrlService->resolvePreviewUrl(
@@ -81,19 +81,17 @@ class ShowSeriesAction
         if (! $canInspect) {
             unset($data['moderation_labels'], $data['moderation_reason'], $data['moderated_by']);
         } elseif ($includePhotos && $series->publication_status === Series::PUBLICATION_REJECTED) {
-            $loaded = $series->photos->keyBy('id');
-            $data['blocked_photos'] = $series->photos()->rejected()->with('moderation')
+            $canReview = $request->user()->can('manualPublish', $series);
+            $previews = $series->photos->pluck('preview_url', 'id');
+            $data['blocked_photos'] = $series->photos()->rejected()
+                ->with($canReview ? $summary.',model,model_version,scores' : $summary)
+                ->orderBy('id')
                 ->get(['id', 'original_name', 'path', 'preview_path'])
-                ->map(function ($photo) use ($loaded, $disk, $canReview) {
-                    if ($visible = $loaded->get($photo->id)) {
-                        return $visible->only(['id', 'original_name', 'preview_url']);
-                    }
-
-                    return $photo->only(['id', 'original_name']) + [
-                        'preview_url' => $this->seriesPhotoUrlService->resolvePreviewUrl($disk, $photo->preview_path ?: $photo->path),
-                        'review' => $photo->moderation->review($canReview),
-                    ];
-                });
+                ->map(fn ($photo) => $photo->only(['id', 'original_name']) + [
+                    'preview_url' => $previews->get($photo->id)
+                        ?? $this->seriesPhotoUrlService->resolvePreviewUrl($disk, $photo->preview_path ?: $photo->path),
+                    'review' => $photo->moderation->review($canReview),
+                ]);
         }
         $data['taken_at'] = DB::table('photos')
             ->leftJoin('photo_metadata', 'photo_metadata.photo_id', '=', 'photos.id')
