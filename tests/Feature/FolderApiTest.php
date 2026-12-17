@@ -86,6 +86,24 @@ class FolderApiTest extends TestCase
         $this->withToken($slug)->getJson('/api/v1/import/folders')->assertUnauthorized();
     }
 
+    public function test_imports_ignore_publication_requests_with_or_without_folder_while_journal_can_publish(): void
+    {
+        $user = User::factory()->create();
+        $folder = $user->folders()->create(['name' => 'Test']);
+        $this->withToken($user->createToken('account')->plainTextToken);
+
+        foreach ([[], ['folder_key' => $folder->slug]] as $target) {
+            $id = $this->postJson('/api/v1/import/series', $this->upload() + $target + ['is_public' => '1'])
+                ->assertCreated()->assertJsonPath('publication_status', 'draft')->json('id');
+            $this->assertDatabaseHas('series', [
+                'id' => $id, 'is_public' => false, 'publication_requested_at' => null,
+            ]);
+        }
+
+        $this->postJson('/api/v1/series', $this->upload() + ['is_public' => '1'])
+            ->assertCreated()->assertJsonPath('publication_status', 'pending_moderation');
+    }
+
     public function test_scoped_import_is_idempotent_and_cannot_access_other_series_or_account(): void
     {
         $user = User::factory()->create();
@@ -147,7 +165,7 @@ class FolderApiTest extends TestCase
         $this->postJson('/api/v1/import/series', $this->upload() + ['folder_ids' => [$folder->id]])->assertUnprocessable();
         $this->postJson('/api/v1/import/series', $this->upload() + ['folder_id' => $foreign->id])->assertUnprocessable();
         $this->postJson('/api/v1/import/series', $this->upload() + ['folder_id' => $folder->id, 'is_public' => 1])
-            ->assertCreated()->assertJsonPath('folder_id', $folder->id)->assertJsonPath('publication_status', 'pending_moderation');
+            ->assertCreated()->assertJsonPath('folder_id', $folder->id)->assertJsonPath('publication_status', 'draft');
         $this->postJson('/api/v1/import/series', $this->upload())->assertCreated()->assertJsonPath('folder_id', null);
         $this->withToken($account)->deleteJson('/api/v1/import-keys/'.$key['id'])->assertNoContent();
         $this->withToken($key['token'])->getJson('/api/v1/import/folders')->assertUnauthorized();
