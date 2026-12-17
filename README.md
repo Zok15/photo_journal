@@ -5,6 +5,8 @@ Pet project: Laravel API для работы с фотосериями с аси
 
 ---
 
+[Загрузка серий через API импорта](IMPORT.md)
+
 ## Stack
 
 Backend: Laravel 12 (PHP 8.2+)  

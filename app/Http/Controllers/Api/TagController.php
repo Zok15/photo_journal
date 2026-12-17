@@ -20,6 +20,7 @@ class TagController extends Controller
         $this->authorize('create', Tag::class);
 
         $data = $request->validate([
+            'folder' => ['nullable', 'regex:/^(none|[1-9][0-9]*)$/'],
             'q' => ['nullable', 'string', 'max:120'],
             'limit' => ['nullable', 'integer', 'min:1', 'max:500'],
         ]);
@@ -30,8 +31,8 @@ class TagController extends Controller
 
         $tagsQuery = Tag::query()
             ->select(['id', 'name'])
-            ->whereHas('series', function ($builder) use ($userId): void {
-                $builder->where('series.user_id', $userId);
+            ->whereHas('series', function ($builder) use ($userId, $data): void {
+                $builder->where('series.user_id', $userId)->inFolder($data['folder'] ?? null);
             })
             ->orderBy('name')
             ->limit($limit);

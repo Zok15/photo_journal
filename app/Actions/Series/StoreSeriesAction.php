@@ -2,9 +2,11 @@
 
 namespace App\Actions\Series;
 
+use App\Models\ImportKey;
 use App\Models\Series;
 use App\Services\PhotoBatchUploader;
 use App\Services\Series\SeriesCacheService;
+use Illuminate\Support\Facades\DB;
 
 class StoreSeriesAction
 {
@@ -19,8 +21,14 @@ class StoreSeriesAction
      * @param array<int, \Illuminate\Http\UploadedFile> $files
      * @return array{status:int, payload:array<string,mixed>}
      */
-    public function execute(int $userId, array $validated, array $files, string $disk, bool $deferPostUploadJobs = false): array
-    {
+    public function execute(
+        int $userId,
+        array $validated,
+        array $files,
+        string $disk,
+        bool $deferPostUploadJobs = false,
+        ?ImportKey $key = null
+    ): array {
         $requestedPublic = (bool) ($validated['is_public'] ?? false);
 
         $series = new Series([
@@ -33,7 +41,11 @@ class StoreSeriesAction
             $series->requestModeration();
         }
 
-        $series->save();
+        DB::transaction(function () use ($series, $validated, $key) {
+            $series->save();
+            $series->folders()->attach($validated['folder_ids'] ?? []);
+            $key?->series()->attach($series->id, ['external_id' => $validated['external_id'] ?? null]);
+        });
         $uploadResult = $this->photoBatchUploader->uploadToSeries($series, $files, $disk, $deferPostUploadJobs);
         $created = $uploadResult['created'];
         $failed = $uploadResult['failed'];

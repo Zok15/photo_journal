@@ -6,6 +6,10 @@ use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\SeriesController;
 use App\Http\Controllers\Api\SeriesPhotoController;
 use App\Http\Controllers\Api\TagController;
+use App\Http\Controllers\Api\FolderController;
+use App\Http\Controllers\Api\ImportController;
+use App\Http\Controllers\Api\ImportKeyController;
+use App\Http\Middleware\AuthenticateImport;
 use Illuminate\Support\Facades\Route;
 
 // Все API-эндпоинты проекта живут под /api/v1.
@@ -22,7 +26,23 @@ Route::prefix('v1')->group(function () {
     Route::get('public/series/{series}', [SeriesController::class, 'publicShow']);
 
     // Защищенные маршруты (требуется Bearer-токен Sanctum).
+    Route::prefix('import')->middleware(AuthenticateImport::class)->group(function () {
+        Route::get('folders', [ImportController::class, 'folders']);
+        Route::post('series', [ImportController::class, 'store']);
+        Route::get('series/{id}', [ImportController::class, 'show'])->whereNumber('id');
+        Route::post('series/{id}/photos', [ImportController::class, 'photos'])->whereNumber('id');
+    });
+
     Route::middleware('auth:sanctum')->group(function () {
+        Route::post('folders/assign', [FolderController::class, 'assign']);
+        Route::put('folders/order', [FolderController::class, 'reorder']);
+        Route::apiResource('folders', FolderController::class)->except('show');
+        Route::get('series/{series}/folders', [FolderController::class, 'membership']);
+        Route::put('series/{series}/folders', [FolderController::class, 'sync']);
+        Route::get('import-keys', [ImportKeyController::class, 'index']);
+        Route::post('import-keys', [ImportKeyController::class, 'store']);
+        Route::delete('import-keys/{id}', [ImportKeyController::class, 'destroy'])->whereNumber('id');
+
         Route::post('auth/logout', [AuthController::class, 'logout']);
         Route::post('auth/email/verification-notification', [AuthController::class, 'resendVerificationEmail'])
             ->middleware('throttle:6,1');

@@ -31,12 +31,11 @@ class ListSeriesAction
         $dateField = (string) ($validated['date_field'] ?? 'added');
         $seriesTable = (new Series())->getTable();
 
-        $query = Series::query()->where('user_id', $userId);
+        $query = Series::query()->where('user_id', $userId)->inFolder($validated['folder'] ?? null);
+        $calendarDatesQuery = clone $query;
         if (! $statusOnly) {
             $query->with('tags')->withCount('photos');
         }
-
-        $calendarDatesQuery = Series::query()->where('user_id', $userId);
 
         $search = trim((string) ($validated['search'] ?? ''));
         if ($search !== '') {
@@ -195,7 +194,7 @@ class ListSeriesAction
                 ->header('Vary', 'Authorization, Accept');
         }
 
-        $lastModified = $this->seriesHttpCacheService->latestTimestamp(
+        $lastModified = isset($validated['folder']) ? null : $this->seriesHttpCacheService->latestTimestamp(
             (clone $query)->max($seriesTable.'.updated_at'),
             DB::table('photos')
                 ->join($seriesTable, $seriesTable.'.id', '=', 'photos.series_id')

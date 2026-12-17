@@ -56,6 +56,16 @@ class User extends Authenticatable implements FilamentUser, MustVerifyEmailContr
         ];
     }
 
+    public function folders()
+    {
+        return $this->hasMany(Folder::class);
+    }
+
+    public function importKeys()
+    {
+        return $this->hasMany(ImportKey::class);
+    }
+
     public function series()
     {
         return $this->hasMany(Series::class);

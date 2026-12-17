@@ -106,6 +106,20 @@ class Series extends Model
         return $this->belongsTo(User::class);
     }
 
+    public function folders()
+    {
+        return $this->belongsToMany(Folder::class);
+    }
+
+    public function scopeInFolder($query, $folder): void
+    {
+        if ($folder === 'none') {
+            $query->doesntHave('folders');
+        } elseif ($folder !== null) {
+            $query->whereHas('folders', fn ($folders) => $folders->whereKey($folder));
+        }
+    }
+
     public function photos()
     {
         return $this->hasMany(Photo::class);

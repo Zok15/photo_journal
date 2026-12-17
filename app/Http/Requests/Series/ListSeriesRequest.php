@@ -14,6 +14,7 @@ class ListSeriesRequest extends FormRequest
     public function rules(): array
     {
         return [
+            'folder' => ['nullable', 'regex:/^(none|[1-9][0-9]*)$/'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
             'page' => ['nullable', 'integer', 'min:1'],
             'search' => ['nullable', 'string', 'max:255'],
