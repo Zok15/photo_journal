@@ -20,6 +20,10 @@ class ImportController extends Controller
     {
         $key = $request->attributes->get('import_key');
 
+        if ($key->unfiled_only) {
+            return [];
+        }
+
         return $key->user->folders()
             ->when($key->folder_id, fn ($query, $id) => $query->whereKey($id))
             ->orderBy('sort_order')->get(['id', 'name']);
@@ -29,6 +33,7 @@ class ImportController extends Controller
     {
         $key = $request->attributes->get('import_key');
         $data = $request->validated();
+        abort_if($key->unfiled_only && (isset($data['folder_key']) || isset($data['folder_id'])), 403);
         $folderId = $data['folder_id'] ?? $key->folder_id;
         if (isset($data['folder_key'])) {
             $folder = $key->user->folders()->findOrFail(Str::afterLast($data['folder_key'], '-'));

@@ -89,25 +89,4 @@ class FolderController extends Controller
 
         return response()->noContent();
     }
-
-    public function assign(Request $request)
-    {
-        $user = $request->user();
-        $data = $request->validate([
-            'folder_ids' => ['required', 'array', 'list'],
-            'folder_ids.*' => ['integer', 'distinct', Folder::ownedBy($user->id)],
-            'series_ids' => ['required', 'array', 'list', 'max:100'],
-            'series_ids.*' => ['integer', 'distinct'],
-        ]);
-
-        DB::transaction(function () use ($data, $user) {
-            $series = $user->series()->whereKey($data['series_ids'])->lockForUpdate()->get();
-            abort_unless($series->count() === count($data['series_ids']), 404);
-            foreach ($series as $item) {
-                $item->folders()->syncWithoutDetaching($data['folder_ids']);
-            }
-        });
-
-        return response()->noContent();
-    }
 }

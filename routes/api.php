@@ -34,12 +34,12 @@ Route::prefix('v1')->group(function () {
     });
 
     Route::middleware('auth:sanctum')->group(function () {
-        Route::post('folders/assign', [FolderController::class, 'assign']);
         Route::put('folders/order', [FolderController::class, 'reorder']);
         Route::apiResource('folders', FolderController::class)->except('show');
         Route::get('series/{series}/folders', [FolderController::class, 'membership']);
         Route::put('series/{series}/folders', [FolderController::class, 'sync']);
         Route::get('import-keys', [ImportKeyController::class, 'index']);
+        Route::post('import-keys/parameters', [ImportKeyController::class, 'parameters']);
         Route::post('import-keys', [ImportKeyController::class, 'store']);
         Route::delete('import-keys/{id}', [ImportKeyController::class, 'destroy'])->whereNumber('id');
 

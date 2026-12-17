@@ -42,7 +42,8 @@ class FolderApiTest extends TestCase
         $this->getJson("/api/v1/tags?folder=$a")->assertJsonCount(0, 'data');
         $this->getJson("/api/v1/series?folder=$b")->assertJsonPath('calendar_dates', []);
         $this->getJson('/api/v1/series?folder=none&status_only=1')->assertJsonPath('data.0.id', $other->id);
-        $this->postJson('/api/v1/folders/assign', ['series_ids' => [$id, $other->id], 'folder_ids' => [$b]])->assertNoContent();
+        $this->putJson("/api/v1/series/$id/folders", ['folder_ids' => [$a, $b]])->assertNoContent();
+        $this->putJson("/api/v1/series/$other->id/folders", ['folder_ids' => [$b]])->assertNoContent();
         $this->getJson("/api/v1/series/$id/folders")->assertJsonCount(2, 'folder_ids');
         $this->getJson('/api/v1/folders')->assertJsonPath('data.0.id', $b)->assertJsonPath('data.0.series_count', 2)->assertJsonPath('unfiled_count', 0);
         $this->putJson("/api/v1/series/$id/folders", ['folder_ids' => [$a]])->assertNoContent();
@@ -62,7 +63,7 @@ class FolderApiTest extends TestCase
         $this->deleteJson("/api/v1/folders/$a")->assertNotFound();
         $this->putJson("/api/v1/series/$id/folders", ['folder_ids' => [$a]])->assertUnprocessable();
         $this->getJson("/api/v1/series/$foreign/folders")->assertNotFound();
-        $this->postJson('/api/v1/folders/assign', ['series_ids' => [$id, $foreign], 'folder_ids' => [$b]])->assertNotFound();
+        $this->putJson("/api/v1/series/$foreign/folders", ['folder_ids' => [$b]])->assertNotFound();
         $this->assertDatabaseCount('folder_series', 0);
     }
 
@@ -102,6 +103,48 @@ class FolderApiTest extends TestCase
 
         $this->postJson('/api/v1/series', $this->upload() + ['is_public' => '1'])
             ->assertCreated()->assertJsonPath('publication_status', 'pending_moderation');
+    }
+
+    public function test_parameter_tokens_are_private_reusable_scoped_and_revocable(): void
+    {
+        $user = User::factory()->create();
+        $folder = $user->folders()->create(['name' => 'North']);
+        $other = $user->folders()->create(['name' => 'South']);
+        $foreign = User::factory()->create()->folders()->create(['name' => 'Private']);
+        $account = $user->createToken('account')->plainTextToken;
+        $url = '/api/v1/import-keys/parameters';
+        $this->withToken($account);
+        $this->postJson($url, [])->assertUnprocessable();
+        $this->postJson($url, ['folder_id' => $foreign->id])->assertUnprocessable();
+        $target = ['folder_id' => $folder->id];
+        $token = $this->postJson($url, $target)->assertCreated()->assertHeader('Cache-Control', 'no-store, private')->json('token');
+        $this->postJson($url, $target)->assertOk()->assertJsonPath('token', $token);
+        $otherToken = $this->postJson($url, ['folder_id' => $other->id])->assertCreated()->json('token');
+        $unfiled = $this->postJson($url, ['folder_id' => null])->assertCreated()->json('token');
+        $this->assertCount(3, array_unique([$token, $otherToken, $unfiled]));
+        $key = $user->importKeys()->where('folder_id', $folder->id)->firstOrFail();
+        $this->assertNotSame(explode('.', $token)[1], $key->getRawOriginal('secret'));
+        $this->getJson('/api/v1/import-keys')->assertJsonCount(3)->assertJsonMissingPath('0.secret')
+            ->assertJsonPath('0.unfiled_only', true)->assertDontSee(explode('.', $token)[1]);
+
+        $this->app['auth']->forgetGuards();
+        $this->withToken($token)->getJson('/api/v1/profile')->assertUnauthorized();
+        $this->postJson($url, $target)->assertUnauthorized();
+        $this->postJson('/api/v1/import/series', $this->upload() + ['folder_key' => $other->slug])->assertForbidden();
+        $id = $this->postJson('/api/v1/import/series', $this->upload() + ['folder_key' => $folder->slug])
+            ->assertCreated()->assertJsonPath('folder_id', $folder->id)->assertJsonPath('publication_status', 'draft')->json('id');
+        $this->withToken($otherToken)->getJson("/api/v1/import/series/$id")->assertNotFound();
+        $this->withToken($unfiled)->getJson('/api/v1/import/folders')->assertExactJson([]);
+        $this->postJson('/api/v1/import/series', $this->upload() + $target)->assertForbidden();
+        $this->postJson('/api/v1/import/series', $this->upload() + ['folder_key' => $folder->slug])->assertForbidden();
+        $loose = $this->postJson('/api/v1/import/series', $this->upload())->assertCreated()->assertJsonPath('folder_id', null)->json('id');
+        $folder->series()->attach($loose);
+        $this->getJson("/api/v1/import/series/$loose")->assertNotFound();
+
+        $this->app['auth']->forgetGuards();
+        $this->withToken($account)->deleteJson('/api/v1/import-keys/'.$key->id)->assertNoContent();
+        $this->assertNotSame($token, $this->postJson($url, $target)->assertCreated()->json('token'));
+        $this->withToken($token)->getJson('/api/v1/import/folders')->assertUnauthorized();
     }
 
     public function test_scoped_import_is_idempotent_and_cannot_access_other_series_or_account(): void
